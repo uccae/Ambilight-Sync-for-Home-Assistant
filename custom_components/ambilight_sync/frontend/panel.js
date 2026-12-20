@@ -398,6 +398,7 @@ class AmbilightSyncPanel extends HTMLElement {
     this.dataset.theme = value?.themes?.darkMode ? "dark" : "light";
     // Never re-render on routine HA state updates. Native dropdowns stay open.
     if (first && this.isConnected) this._load();
+    this._syncMenu();
   }
   get hass() { return this._hass; }
   set panel(value) { this._panel = value; }
@@ -1947,7 +1948,7 @@ class AmbilightSyncPanel extends HTMLElement {
   }
 
   _brandMarkup() {
-    return `<header><div class="brand"><div class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="13" rx="3" stroke="currentColor" stroke-width="1.6"/><path d="M8 21h8m-4-4v4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></div><div class="head-copy"><h1>${esc(this.t.title)}</h1></div></div><span class="version" aria-label="${esc(this.t.version)} ${PANEL_VERSION}">${PANEL_VERSION}</span></header>`;
+    return `<header><ha-menu-button id="ha-menu" style="margin:-8px 4px 0 -8px;color:var(--primary-text-color)"></ha-menu-button><div class="brand"><div class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="13" rx="3" stroke="currentColor" stroke-width="1.6"/><path d="M8 21h8m-4-4v4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></div><div class="head-copy"><h1>${esc(this.t.title)}</h1></div></div><span class="version" aria-label="${esc(this.t.version)} ${PANEL_VERSION}">${PANEL_VERSION}</span></header>`;
   }
 
   _syncLabControls() {
@@ -2207,7 +2208,12 @@ class AmbilightSyncPanel extends HTMLElement {
   _renderLoading() { this.shadowRoot.innerHTML = `<style>${this._css()}</style><main><div class="loading">Ambilight Sync…</div></main>`; }
   _renderError(message) { this.shadowRoot.innerHTML = `<style>${this._css()}</style><main><div class="error-card">${esc(message)}</div></main>`; }
 
-  _render() {
+  _render() { this._renderBase(); this._syncMenu(); }
+  // Show the HA sidebar toggle in narrow layouts (mobile / Companion app)
+  set narrow(value) { this._narrow = value; this._syncMenu(); }
+  get narrow() { return this._narrow; }
+  _syncMenu() { const m = this.shadowRoot?.getElementById("ha-menu"); if (m) { m.hass = this._hass; m.narrow = this._narrow; } }
+  _renderBase() {
     this._roomResizeObserver?.disconnect();
     this._cancelRoomPreview();
     this._lightNodes.clear();
