@@ -6,6 +6,7 @@
 - Add Perceptual, Balanced and Peak brightness models independently of black detection, plus draft color diagnostics and bounded live-light tests.
 - Expose active-preset brightness, gamma, intensity, saturation and preset selection as Home Assistant entities for cards and automations.
 - Preserve unsaved panel edits when switching TVs, reconcile externally saved presets, and discard stale color-test responses after stopping or leaving Debug.
+- Include PR #8's Home Assistant menu button for mobile and narrow layouts, including the loading and error screens.
 - Bound light service calls and restore attempts. Keep a slow or unavailable lamp from delaying the other lamps and report failed restoration.
 - Increase the retry delay gradually during longer TV outages and resume normal polling after recovery.
 - Preserve the original state of lights that become available after Sync starts. Prevent two active TVs from controlling or restoring the same light.

@@ -7,6 +7,49 @@ let Panel;
 globalThis.customElements = { get: () => undefined, define: (_, element) => { Panel = element; } };
 await import("../custom_components/ambilight_sync/frontend/panel.js");
 
+test("HA menu receives viewport and hass updates without discarding panel edits", () => {
+  const menu = {};
+  const connection = {};
+  const original = { connection, themes: { darkMode: false } };
+  const updated = { connection, themes: { darkMode: true } };
+  const draft = { unsaved: true };
+  const panel = Object.create(Panel.prototype);
+  Object.assign(panel, {
+    _hass: original, _draft: draft, _dirty: true, dataset: {},
+    shadowRoot: { getElementById: () => menu },
+  });
+  panel.narrow = true;
+  assert.equal(menu.hass, original);
+  assert.equal(menu.narrow, true);
+  panel.hass = updated;
+  assert.equal(menu.hass, updated);
+  panel.narrow = false;
+  assert.equal(menu.narrow, false);
+  assert.equal(panel._draft, draft);
+  assert.equal(panel._dirty, true);
+  let rerendered = false;
+  panel._renderBase = () => { rerendered = true; menu.hass = null; };
+  panel._render();
+  assert.equal(rerendered, true);
+  assert.equal(menu.hass, updated);
+});
+
+test("HA navigation remains available during loading and after a load error", () => {
+  const menu = {};
+  const panel = Object.create(Panel.prototype);
+  Object.assign(panel, {
+    _hass: { language: "en" }, _narrow: true,
+    shadowRoot: { innerHTML: "", getElementById: () => menu },
+  });
+  for (const render of [() => panel._renderLoading(), () => panel._renderError("<failure>")]) {
+    render();
+    assert.match(panel.shadowRoot.innerHTML, /<ha-menu-button id="ha-menu"/);
+    assert.equal(menu.hass, panel.hass);
+    assert.equal(menu.narrow, true);
+  }
+  assert.match(panel.shadowRoot.innerHTML, /&lt;failure&gt;/);
+});
+
 function colorTestPanel(sendMessagePromise) {
   const nodes = {
     "debug-test-status": { isConnected: true, textContent: "" },
