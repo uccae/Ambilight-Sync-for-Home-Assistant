@@ -13,7 +13,7 @@
 - Apply changes to the external-control policy without losing explicit light exclusions.
 - Reuse decoded colors, Spatial weights and per-light settings. Avoid sending the TV frame twice to the sidebar and measure frame-to-Home Assistant latency.
 - Fix backup import on current Home Assistant and accept more than 64 presets within the existing backup size limit. Existing profiles, layouts and TV pairing data are retained.
-- Support both Philips TV library versions used by Home Assistant 2026.10–2026.12 and add automated compatibility and regression checks.
+- Support both Philips TV library versions used by Home Assistant 2026.10–2026.12.
 
 ## 0.6.0
 
