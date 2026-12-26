@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+from functools import cached_property
 from hashlib import sha256
 import json
 import math
@@ -69,7 +70,7 @@ class RoomStore:
         self.lock = asyncio.Lock()
         self.data = {"version": 1, "tvs": {}, "lights": {}, "excluded": [], "migration": []}
 
-    @property
+    @cached_property
     def revision(self):
         # A manual-participation toggle must not invalidate a coordinate draft.
         return revision({k: v for k, v in self.data.items() if k != "excluded"})
@@ -120,6 +121,7 @@ class RoomStore:
                         "room": deepcopy(room), "conflicts": conflicts}
                 if conflicts and embedded and not any(i["entry_id"] == entry.entry_id and i["preset_id"] == preset_id for i in self.data["migration"]):
                     self.data["migration"].append(item); changed = True
+        self.__dict__.pop("revision", None)
         if changed:
             await self.storage.async_save(self.data)
 
@@ -154,7 +156,10 @@ class RoomStore:
         data = self.validate_data(data)
         # Store writes atomically; don't expose a partial in-memory draft on I/O failure.
         await self.storage.async_save(data)
+        previous = self.data
         self.data = data
+        if any(previous[key] != data[key] for key in ("tvs", "lights", "migration")):
+            self.__dict__.pop("revision", None)
 
     def with_room(self, entry_id, room, expected=None):
         if expected is not None and expected != self.revision:

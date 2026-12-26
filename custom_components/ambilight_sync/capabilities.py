@@ -29,7 +29,7 @@ def light_capabilities(state: Any) -> dict[str, Any]:
 def command_data(entity_id: str, state: Any, rgb, brightness: int, transition: float) -> dict[str, Any]:
     caps = light_capabilities(state)
     data: dict[str, Any] = {"entity_id": entity_id}
-    if caps["color"]:
+    if caps["color"] and rgb is not None:
         data["rgb_color"] = rgb  # HA converts RGB to the supported native mode.
     if caps["brightness"]:
         data["brightness"] = brightness
@@ -70,8 +70,8 @@ def copy_light_settings(source: dict, targets: dict, states) -> dict[str, dict]:
     """Copy only synchronization controls. Keep every target's identity/mapping."""
     from copy import deepcopy
     result = deepcopy(targets)
-    color_keys = {"color_mode", "saturation"}
-    brightness_keys = {"brightness", "minimum_brightness", "intensity"}
+    color_keys = {"color_mode", "saturation", "ambient_diffusion", "ambient_locality", "ambient_material", "ambient_color_mode"}
+    brightness_keys = {"brightness", "minimum_brightness", "intensity", "brightness_model", "ambient_distance"}
     transition_keys = {"transition", "scene_cut_transition"}
     for entity_id, target in result.items():
         caps = light_capabilities(states.get(entity_id))

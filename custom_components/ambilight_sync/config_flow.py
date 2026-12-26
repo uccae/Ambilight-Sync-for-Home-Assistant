@@ -120,7 +120,8 @@ class AmbilightSyncConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         schema = vol.Schema({vol.Required(CONF_PIN): str})
 
-        if user_input is None:
+        if user_input is None or self._pair_state is None:
+            self._pair_state = None
             try:
                 self._pair_state = await self._hub.pairRequest(
                     APP_ID,
@@ -138,7 +139,13 @@ class AmbilightSyncConfigFlow(ConfigFlow, domain=DOMAIN):
                     },
                 )
             except GeneralFailure:
-                errors["base"] = "cannot_connect"
+                await self._hub.session.aclose()
+                self._hub = None
+                return self.async_show_form(
+                    step_id="user",
+                    data_schema=self.add_suggested_values_to_schema(USER_SCHEMA, self._current),
+                    errors={"base": "cannot_connect"},
+                )
             return self.async_show_form(step_id="pair", data_schema=schema, errors=errors)
 
         try:

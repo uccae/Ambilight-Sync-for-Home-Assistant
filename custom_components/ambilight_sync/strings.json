@@ -28,6 +28,15 @@
     }
   },
   "entity": {
+    "number": {
+      "control_brightness": {"name": "Brightness"},
+      "control_gamma": {"name": "Brightness gamma"},
+      "control_intensity": {"name": "Intensity"},
+      "control_saturation": {"name": "Saturation"}
+    },
+    "select": {
+      "control_preset": {"name": "Preset"}
+    },
     "switch": {
       "sync": {
         "name": "Ambilight Sync"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import colorsys
 import math
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from .const import (
@@ -24,6 +25,7 @@ from .const import (
 
 RGB = tuple[int, int, int]
 WeightedSamples = list[tuple[RGB, float]]
+PIXEL_SIDES = (ZONE_TOP, ZONE_RIGHT, ZONE_BOTTOM, ZONE_LEFT)
 
 
 def _clamp_channel(value: float) -> int:
@@ -91,94 +93,96 @@ def payload_has_samples(payload: Any) -> bool:
     return False
 
 
-def extract_tv_preview(payload: Any) -> dict[str, list[list[int]]] | None:
-    """Expose TV perimeter samples without applying any light color settings.
+@dataclass(slots=True)
+class ColorFrame:
+    """One decoded jointSPACE layer shared by rendering and previews."""
 
-    Keep jointSPACE index order: top left to right, right top to bottom,
-    bottom right to left, and left bottom to top. Black is a valid sample.
-    """
+    sides: dict[str, list[RGB]]
+    counts: tuple[int, ...]
+    pixels: tuple[RGB, ...]
+
+    @property
+    def all_zero(self) -> bool:
+        return bool(self.pixels) and all(rgb == (0, 0, 0) for rgb in self.pixels)
+
+
+def decode_frame(payload: Any) -> ColorFrame:
+    if isinstance(payload, ColorFrame):
+        return payload
     layer = _layer_from_payload(payload)
-    if layer is None:
+    sides = {name: _pixels_from_side(layer.get(name)) if layer is not None else []
+             for name in PIXEL_SIDES}
+    return ColorFrame(
+        sides, tuple(map(len, sides.values())),
+        tuple(rgb for side in sides.values() for rgb in side),
+    )
+
+
+def extract_tv_preview(payload: Any) -> dict[str, list[list[int]]] | None:
+    """Expose the raw perimeter in clockwise jointSPACE index order."""
+    frame = decode_frame(payload)
+    if not frame.pixels:
         return None
-    sides = {
-        side: [list(rgb) for rgb in _pixels_from_side(layer.get(side))]
-        for side in (ZONE_TOP, ZONE_RIGHT, ZONE_BOTTOM, ZONE_LEFT)
-    }
-    return sides if any(sides.values()) else None
+    return {side: [list(rgb) for rgb in pixels] for side, pixels in frame.sides.items()}
+
+
+def spatial_geometry(
+    counts: tuple[int, ...], x: float, y: float, falloff_percent: float,
+) -> list[dict[str, Any]]:
+    """Build the color-independent part of a Spatial preview and sample map."""
+    x = max(-100.0, min(100.0, float(x)))
+    y = max(-100.0, min(100.0, float(y)))
+    falloff = max(5.0, min(100.0, float(falloff_percent)))
+    sigma = 18.0 + 1.20 * falloff
+    cutoff_ratio = 0.01 if falloff >= 90.0 else 0.025
+
+    geometry = []
+    raw_weights = []
+    for side, count in zip(PIXEL_SIDES, counts, strict=True):
+        for index in range(count):
+            t = (index + 0.5) / count
+            if side == ZONE_TOP:
+                px, py = -100.0 + 200.0 * t, -100.0
+            elif side == ZONE_RIGHT:
+                px, py = 100.0, -100.0 + 200.0 * t
+            elif side == ZONE_BOTTOM:
+                px, py = 100.0 - 200.0 * t, 100.0
+            else:
+                px, py = -100.0, 100.0 - 200.0 * t
+            distance = math.hypot(px - x, py - y)
+            raw_weights.append(math.exp(-0.5 * (distance / sigma) ** 2))
+            geometry.append({
+                "x": round(px, 4), "y": round(py, 4),
+                "side": side, "index": index, "count": count,
+            })
+
+    max_weight = max(raw_weights, default=0.0)
+    if max_weight <= 0:
+        return []
+    for segment, weight in zip(geometry, raw_weights, strict=True):
+        relative = weight / max_weight
+        segment["weight"] = round(relative, 6)
+        segment["active"] = relative >= cutoff_ratio
+    return geometry
+
+
+@dataclass(slots=True)
+class SpatialFrame:
+    """Use cached geometry with the colors from one frame."""
+
+    geometry: list[dict[str, Any]]
+    pixels: tuple[RGB, ...]
+
+    def preview(self) -> list[dict[str, Any]]:
+        return [{"rgb": list(rgb), **segment}
+                for rgb, segment in zip(self.pixels, self.geometry, strict=True)]
 
 
 def extract_spatial_weight_map(
     payload: Any, x: float, y: float, falloff_percent: float
 ) -> list[dict[str, Any]]:
-    """Return positioned Ambilight pixels and their relative spatial weights.
-
-    The returned map is also suitable for diagnostics/UI visualization. ``weight``
-    is normalized so the strongest pixel is 1.0. ``active`` mirrors the cutoff
-    used by the actual Spatial color calculation, so the sidebar can display
-    the same influence area that the engine really uses.
-    """
-    layer = _layer_from_payload(payload)
-    if layer is None:
-        return []
-
-    x = max(-100.0, min(100.0, float(x)))
-    y = max(-100.0, min(100.0, float(y)))
-    falloff = max(5.0, min(100.0, float(falloff_percent)))
-    sigma = 18.0 + 1.20 * falloff
-
-    positioned: list[tuple[RGB, float, float, str, int, int]] = []
-
-    def append_side(side_name: str) -> None:
-        pixels = _pixels_from_side(layer.get(side_name))
-        count = len(pixels)
-        if count <= 0:
-            return
-        for index, rgb in enumerate(pixels):
-            t = (index + 0.5) / count
-            if side_name == ZONE_TOP:
-                px, py = -100.0 + 200.0 * t, -100.0
-            elif side_name == ZONE_RIGHT:
-                px, py = 100.0, -100.0 + 200.0 * t
-            elif side_name == ZONE_BOTTOM:
-                px, py = 100.0 - 200.0 * t, 100.0
-            else:  # left is numbered bottom -> top
-                px, py = -100.0, 100.0 - 200.0 * t
-            positioned.append((rgb, px, py, side_name, index, count))
-
-    for side_name in (ZONE_TOP, ZONE_RIGHT, ZONE_BOTTOM, ZONE_LEFT):
-        append_side(side_name)
-
-    if not positioned:
-        return []
-
-    raw: list[tuple[RGB, float, float, str, int, int, float]] = []
-    max_weight = 0.0
-    for rgb, px, py, side_name, index, count in positioned:
-        distance = math.hypot(px - x, py - y)
-        weight = math.exp(-0.5 * (distance / sigma) ** 2)
-        raw.append((rgb, px, py, side_name, index, count, weight))
-        max_weight = max(max_weight, weight)
-
-    if max_weight <= 0:
-        return []
-
-    cutoff_ratio = 0.01 if falloff >= 90.0 else 0.025
-    result: list[dict[str, Any]] = []
-    for rgb, px, py, side_name, index, count, weight in raw:
-        relative = weight / max_weight
-        result.append(
-            {
-                "rgb": list(rgb),
-                "x": round(px, 4),
-                "y": round(py, 4),
-                "side": side_name,
-                "index": index,
-                "count": count,
-                "weight": round(relative, 6),
-                "active": relative >= cutoff_ratio,
-            }
-        )
-    return result
+    frame = decode_frame(payload)
+    return SpatialFrame(spatial_geometry(frame.counts, x, y, falloff_percent), frame.pixels).preview()
 
 
 def extract_spatial_samples(
@@ -409,16 +413,9 @@ def extract_zone_samples(
     bottom-right, and left starts at bottom-left. Composite zones use the
     nearest quarter of adjacent edges, weighted by Corner influence.
     """
-    layer = _layer_from_payload(payload)
-    if layer is None:
-        return {}
-
-    sides = {
-        ZONE_LEFT: _pixels_from_side(layer.get(ZONE_LEFT)),
-        ZONE_RIGHT: _pixels_from_side(layer.get(ZONE_RIGHT)),
-        ZONE_TOP: _pixels_from_side(layer.get(ZONE_TOP)),
-        ZONE_BOTTOM: _pixels_from_side(layer.get(ZONE_BOTTOM)),
-    }
+    frame = decode_frame(payload)
+    # Preserve the established order for the all-zone aggregate.
+    sides = {side: frame.sides[side] for side in (ZONE_LEFT, ZONE_RIGHT, ZONE_TOP, ZONE_BOTTOM)}
 
     result: dict[str, WeightedSamples] = {
         zone: _weighted(pixels) for zone, pixels in sides.items() if pixels
@@ -542,7 +539,18 @@ def stabilized_color(rgb: RGB, strength_percent: float = 100.0, noise_floor: flo
     )  # type: ignore[return-value]
 
 
-def output_brightness(rgb: RGB, intensity: float, maximum: float, minimum: float) -> int:
+BRIGHTNESS_MODELS = ("perceptual", "balanced", "peak")
+
+
+def output_luminance_percent(rgb: RGB, model: str) -> float:
+    if model == "perceptual":
+        return rec709_luminance_percent(rgb)
+    peak = max(0.0, min(255.0, max(rgb)))/255.0*100.0
+    return peak if model == "peak" else (peak+rec709_luminance_percent(rgb))/2
+
+
+def output_brightness(rgb: RGB, intensity: float, maximum: float, minimum: float,
+                      model: str = "perceptual") -> int:
     """Scale scene luma independently of chroma and clamp the physical output.
 
     Preserve the existing maximum setting's scaling for old presets. Intensity
@@ -550,7 +558,7 @@ def output_brightness(rgb: RGB, intensity: float, maximum: float, minimum: float
     """
     maximum = max(10.0, min(100.0, maximum))
     minimum = max(0.0, min(maximum, minimum))
-    value = 255.0 * rec709_luminance_percent(rgb) / 100.0
+    value = 255.0 * output_luminance_percent(rgb, model) / 100.0
     value *= maximum / 100.0 * intensity / 100.0
     return max(1, min(round(255.0 * maximum / 100.0), max(
         round(value), round(255.0 * minimum / 100.0)
@@ -565,6 +573,4 @@ def rec709_luminance_percent(rgb: RGB) -> float:
 
 def payload_is_all_zero(payload: Any) -> bool:
     """Return True only when Ambilight payload contains samples and all are 0,0,0."""
-    zones = extract_zone_samples(payload, 0.0)
-    samples = zones.get(ZONE_ALL, [])
-    return bool(samples) and all(rgb == (0, 0, 0) for rgb, _ in samples)
+    return decode_frame(payload).all_zero

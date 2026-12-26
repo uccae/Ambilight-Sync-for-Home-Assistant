@@ -83,6 +83,15 @@ In Classic, you can blend several zones for one light, such as **Left 50% + Righ
 
 In Ambient, enter distances in meters and the screen diagonal in inches. Physical positions are shared across presets; each preset keeps its own lighting settings. Natural, Matte, Reflective and Atmospheric are available, along with Phosphor.
 
+- **Light propagation** sets distance attenuation, whole-screen diffusion, the width of each light's local color region, and material response. Direct light uses the nearest region in the 3D layout with diffusion, attenuation and material response bypassed. Reset propagation restores the selected light behavior's defaults.
+- **Ambient color selection** offers Average (original linear RGB mixing), Perceptual (emphasis on visually prominent samples) and Dominant (emphasis on well-supported hue groups). The latter two keep the original spatial average's peak energy.
+- **Local black detection** uses a geometry-only sample before diffusion. Diffused detection is the default. The existing threshold, hold and fade controls apply in either case.
+- **Phosphor** has its own enable switch, afterglow intensity (0–25%), and decay time (80–600 ms). Reset restores the behavior's default switch state, 12% intensity and 250 ms decay.
+
+The **Brightness model** in the shared settings uses Perceptual (Rec.709) by default. Balanced averages Rec.709 and the strongest RGB channel. Peak uses just the strongest channel. This changes output brightness independently of black detection. The light override panel can set a different brightness model and, in Ambient, individual propagation and color-selection settings.
+
+**Settings → Debug → Color test** runs a synthetic perimeter pattern through the draft preset and shows the stages and generated light command. Compare Processed and Measured requests one sample of each from the TV on demand. **Play on light** applies the pattern to the selected participating light for up to 10 seconds using the saved running preset.
+
 Selecting a lamp in the room editor makes that physical lamp show a steady accent so you can identify it. Click empty space to clear the selection and end identification. The color preview itself uses the latest cached TV frame.
 
 ## Make the light feel right
@@ -144,6 +153,8 @@ After repeated connection failures, Ambilight Sync retries and can look for the 
 
 Automatic discovery needs a saved stable device identifier and reachable SSDP/UPnP. It can be blocked by Wi-Fi isolation or VLAN boundaries. Compatible TVs can use read-only HTTP; existing HTTPS pairing remains supported.
 
+During a longer outage, retries gradually slow down to a maximum delay of about eight seconds between attempts. Successful recovery restores the configured polling rate.
+
 Debug shows the connection state, current address and transport, last successful response, recovery activity and effective polling rate.
 
 ## Updating and backups
@@ -155,6 +166,10 @@ Use **Settings → Backup & Restore** in the Ambilight Sync panel to export or i
 ## Automations
 
 The integration exposes a Sync switch, usually `switch.ambilight_sync`. You can also share it with Apple Home through Home Assistant's HomeKit Bridge.
+
+The device also exposes brightness, brightness gamma, intensity, and saturation sliders, plus a preset selector. The sliders edit the active preset, including while Sync is off. Setting a non-neutral gamma enables Lab color correction for that preset. Individual lamp overrides still take precedence. Existing Home Assistant registry entries keep their entity IDs.
+
+Several TV profiles can use the same light. Stop the TV that currently controls it before starting Sync or activating an overlapping preset on another TV.
 
 ### Activate a preset
 
@@ -200,7 +215,7 @@ These are observations from specific setups, not guarantees for every firmware o
 
 **The TV is on, but colors stay black.** Check the selected Processed / Measured source and try the other one. Some TVs expose an API that is reachable but does not provide usable colors in every state. Debug reports prolonged suspicious black responses separately from a network failure.
 
-**Lights lag or update unevenly.** Reduce that light's update rate and tune its hardware transition. Compare its target and actual rates in diagnostics. The TV's color API and each light's response both affect latency.
+**Lights lag or update unevenly.** Reduce that light's update rate and tune its hardware transition. Compare its target and actual rates in diagnostics. “Frame → HA” measures the time from receiving a TV color frame to completion of the Home Assistant light service. Measure the physical light response separately.
 
 **A selected lamp stays in the accent color.** Click empty space in the room editor or leave the tab to end identification.
 
@@ -214,10 +229,11 @@ logger:
   default: warning
   logs:
     custom_components.ambilight_sync: debug
-    haphilipsjs: debug
 ```
 
 </details>
+
+Keep the `haphilipsjs` logger at its default level. Its debug output can include TV pairing data and full API responses.
 
 For a bug report, include the TV model and firmware, Home Assistant and integration versions, light model and connection, and relevant diagnostics. Remove credentials, tokens and other private information before posting logs.
 

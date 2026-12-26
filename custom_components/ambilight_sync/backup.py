@@ -7,7 +7,7 @@ from copy import deepcopy
 import json
 import math
 
-from .ambient import BEHAVIORS
+from .ambient import AMBIENT_BOOLEANS, BEHAVIORS, normalize_ambient_options
 from .config_model import (CONF_PROFILE_CONFIG, OVERRIDABLE_SETTINGS, normalize_profile_config,
                            normalize_settings, profile_config_from_entry)
 from .const import DOMAIN, ZONES
@@ -42,7 +42,15 @@ def export_backup(hass):
     room["migration"] = [item for item in room["migration"] if item["entry_id"] in ids]
     # Entry.data (host, username, password, pairing/system metadata) never enters
     # this format. Only allowlisted settings are reconstructed above.
-    return {"format": FORMAT, "version": 1, "profiles": profiles, "room": room}
+    payload = {"format": FORMAT, "version": 1, "profiles": profiles, "room": room}
+    _check_size(payload)
+    return payload
+
+
+def _check_size(payload):
+    # Match the compact UTF-8 JSON downloaded by the panel.
+    if len(json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()) > MAX_BYTES:
+        raise ValueError("Backup exceeds 512 KB")
 
 
 def _finite(value):
@@ -99,17 +107,17 @@ def validate_profile(raw):
     if type(raw["schema_version"]) is not int or raw["schema_version"] not in (7, 8):
         raise ValueError("Unsupported profile version")
     presets = raw["presets"]
-    if not isinstance(presets, dict) or not 0 < len(presets) <= 64 or raw["active_preset"] not in presets:
+    if not isinstance(presets, dict) or not isinstance(raw["active_preset"], str) or raw["active_preset"] not in presets:
         raise ValueError("Invalid presets/active preset")
     setting_keys = set(normalize_settings({}))
     for key, p in presets.items():
-        if not isinstance(key, str) or not 0 < len(key) <= 80 or not isinstance(p, dict) or set(p) != {"name", "global", "lights", "rendering"}:
+        if not isinstance(key, str) or not key.strip() or not isinstance(p, dict) or set(p) != {"name", "global", "lights", "rendering"}:
             raise ValueError("Invalid preset")
         if not isinstance(p["name"], str) or not 0 < len(p["name"]) <= 80 or not isinstance(p["global"], dict) or set(p["global"]) - setting_keys:
             raise ValueError("Unknown preset settings")
         def settings_types(settings):
             for k, v in settings.items():
-                if k in ("restore_on_stop", "restore_on_inactivity_stop"):
+                if k in ("restore_on_stop", "restore_on_inactivity_stop") or k in AMBIENT_BOOLEANS:
                     valid = type(v) is bool
                 elif k == "lab":
                     valid = (
@@ -122,15 +130,15 @@ def validate_profile(raw):
                         and all(type(v[key]) is bool for key in DEFAULTS if type(DEFAULTS[key]) is bool and key in v)
                         and _valid_light_rules(v)
                     )
-                elif k in ("source", "color_mode", "inactivity_mode", "external_control"):
+                elif k in ("source", "color_mode", "inactivity_mode", "external_control", "brightness_model", "ambient_color_mode"):
                     valid = isinstance(v, str)
                 else:
                     valid = type(v) in (int, float)
                 if not valid:
                     raise ValueError(f"Invalid setting type: {k}")
         settings_types(p["global"])
-        if not isinstance(p["lights"], dict) or len(p["lights"]) > 256:
-            raise ValueError("Too many lights")
+        if not isinstance(p["lights"], dict):
+            raise ValueError("Invalid light assignments")
         for entity, config in p["lights"].items():
             if not isinstance(entity, str) or not ENTITY.fullmatch(entity) or not isinstance(config, dict):
                 raise ValueError("Invalid entity assignment")
@@ -150,10 +158,12 @@ def validate_profile(raw):
                 if not isinstance(source, dict) or set(source) != {"zone", "weight"} or source["zone"] not in ZONES or type(source["weight"]) not in (int, float) or source["weight"] <= 0:
                     raise ValueError("Invalid source zone")
         r = p["rendering"]
-        if not isinstance(r, dict) or set(r) != {"version", "mode", "behavior", "phosphor"}:
+        if not isinstance(r, dict) or set(r)-{"options"} != {"version", "mode", "behavior", "phosphor"}:
             raise ValueError("Unknown rendering fields")
         if type(r.get("version")) is not int or r["version"] != 1 or r.get("mode") not in ("classic", "ambient") or r.get("behavior") not in BEHAVIORS or type(r.get("phosphor")) is not bool:
             raise ValueError("Invalid rendering settings")
+        if "options" in r:
+            normalize_ambient_options(r["options"], strict=True)
     normalized = normalize_profile_config(raw)
     # Strict settings validation prevents silent deletion/clamping on import.
     for key, p in presets.items():
@@ -172,19 +182,20 @@ def validate_profile(raw):
 
 
 def prepare_import(hass, payload, devices, entities):
-    if not isinstance(payload, dict) or len(json.dumps(payload, allow_nan=False).encode()) > MAX_BYTES:
-        raise ValueError("Backup is too large or invalid")
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid backup")
+    _check_size(payload)
     _finite(payload)
     if set(payload) != {"format", "version", "profiles", "room"} or payload.get("format") != FORMAT or type(payload.get("version")) is not int or payload["version"] != 1:
         raise ValueError("Unsupported backup format/version")
     if not isinstance(devices, dict) or not isinstance(entities, dict):
         raise ValueError("Invalid device/entity mapping")
     raw_profiles = payload["profiles"]
-    if not isinstance(raw_profiles, list) or not 0 < len(raw_profiles) <= 32:
+    if not isinstance(raw_profiles, list) or not raw_profiles:
         raise ValueError("Invalid device profiles")
     source = {}
     for item in raw_profiles:
-        if not isinstance(item, dict) or set(item) != {"device", "title", "config"} or not isinstance(item["device"], str) or not isinstance(item["title"], str) or len(item["title"]) > 256 or item["device"] in source:
+        if not isinstance(item, dict) or set(item) != {"device", "title", "config"} or not isinstance(item["device"], str) or not isinstance(item["title"], str) or item["device"] in source:
             raise ValueError("Invalid or duplicate device")
         source[item["device"]] = validate_profile(item["config"])
     if set(devices) - set(source):
@@ -195,6 +206,8 @@ def prepare_import(hass, payload, devices, entities):
         target = devices.get(device, device)
         if target is None:
             skipped.append(device); continue
+        if not isinstance(target, str):
+            raise ValueError("Invalid target TV")
         if target not in local:
             unresolved.append({"kind": "device", "id": device}); continue
         if target in used:
@@ -260,6 +273,8 @@ def prepare_import(hass, payload, devices, entities):
                 "lights": len(set().union(*(set(v["lights"]) for v in p["presets"].values())))} for e, p in profiles.items()]
     return {"token": token, "ready": not unresolved and bool(profiles), "unresolved": unresolved,
             "warnings": warnings, "skipped": skipped, "changes": changes,
+            "newly_excluded": sorted(set(data["excluded"]) - set(store.data["excluded"])),
+            "newly_included": sorted(set(store.data["excluded"]) - set(data["excluded"])),
             "geometry_lights": len(data["lights"]),
             "geometry_changed": sum(store.data["lights"].get(e) != p for e,p in data["lights"].items()),
             "geometry_removed": sorted(set(store.data["lights"]) - set(data["lights"])),
@@ -279,9 +294,21 @@ async def apply_import(hass, payload, devices, entities, token):
             raise ProfileConflictError("Configuration changed. Preview the backup again.")
         if not plan["ready"]:
             raise ValueError("Resolve unavailable device/entity assignments before import")
-        old_room, old_options = deepcopy(store.data), {e: deepcopy(entry.options) for e, entry in entries.items()}
+        old_room = deepcopy(store.data)
+        old_options = {e: deepcopy(dict(entry.options)) for e, entry in entries.items()}
         managers = [m for m in hass.data[DOMAIN].values() if hasattr(m, "async_apply_profile_config")]
-        ownership = {m.entry_id: (deepcopy(m._snapshot), set(m._excluded)) for m in managers}
+        claimed_in_import: set[str] = set()
+        for manager in managers:
+            if manager.is_running and (profile := plan["_profiles"].get(manager.entry_id)):
+                desired = profile["presets"][profile["active_preset"]]["lights"].keys()
+                conflicts = desired & (manager._peer_claims() | claimed_in_import)
+                if conflicts:
+                    raise ValueError(manager._conflict_message(conflicts))
+                claimed_in_import.update(desired)
+        ownership = {
+            m.entry_id: (deepcopy(m._snapshot), set(m._excluded), set(m._touched_lights))
+            for m in managers
+        }
         changed_exclusions = set(old_room["excluded"]) ^ set(plan["_room"]["excluded"])
         async def transaction():
             pending = hass.data[DOMAIN].setdefault("_participation_pending", set())
@@ -304,10 +331,12 @@ async def apply_import(hass, payload, devices, entities, token):
                 for e, options in old_options.items():
                     hass.config_entries.async_update_entry(entries[e], options=options)
                 for e, entry in entries.items():
-                    if (m := hass.data[DOMAIN].get(e)) is not None:
+                    if (m := hass.data[DOMAIN].get(e)) is not None and e in ownership:
                         m._excluded = set(ownership[e][1])
                         await m.async_apply_profile_config(profile_config_from_entry(entry))
-                        m._snapshot = deepcopy(ownership[e][0])
+                        if m.is_running:
+                            m._snapshot = deepcopy(ownership[e][0])
+                            m._touched_lights = ownership[e][2]
                 raise
             finally:
                 pending.difference_update(changed_exclusions)

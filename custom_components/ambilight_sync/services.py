@@ -2,20 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import voluptuous as vol
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ServiceValidationError
 
 from .config_model import (
-    CONF_PROFILE_CONFIG,
-    normalize_profile_config,
     profile_config_from_entry,
     resolve_preset,
 )
 from .const import DOMAIN, SERVICE_ACTIVATE_PRESET
-from .manager import AmbilightSyncManager
+from .manager import LightOwnershipError
 from .profile_store import profile_lock, store_profile_locked
 
 _REGISTERED = "_services_registered"
@@ -46,7 +42,10 @@ async def async_register_services(hass: HomeAssistant) -> None:
             if preset_id is None:
                 raise ServiceValidationError(f"Preset not found: {preset_value}")
             profile_config["active_preset"] = preset_id
-            await store_profile_locked(hass, entry, profile_config)
+            try:
+                await store_profile_locked(hass, entry, profile_config)
+            except LightOwnershipError as exc:
+                raise ServiceValidationError(str(exc)) from exc
 
     hass.services.async_register(
         DOMAIN,
