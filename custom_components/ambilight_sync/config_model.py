@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 from typing import Any
-from .ambient import normalize_rendering
+from .ambient import AMBIENT_BOOLEANS, AMBIENT_CHOICES, AMBIENT_RANGES, normalize_ambient_options, normalize_rendering
+from .color import BRIGHTNESS_MODELS
 from .inactivity import MODES as INACTIVITY_MODES, bounded
 from .lab import LIGHT_RULES, normalize_lab
 
@@ -87,6 +88,8 @@ DEFAULT_PRESET_ID = "default"
 DEFAULT_PRESET_NAME = "Default"
 
 OVERRIDABLE_SETTINGS = (
+    "brightness_model",
+    *AMBIENT_RANGES, *AMBIENT_CHOICES, *sorted(AMBIENT_BOOLEANS),
     CONF_COLOR_MODE,
     CONF_UPDATE_RATE,
     CONF_SMOOTHING,
@@ -167,6 +170,7 @@ def normalize_settings(raw: Any, *, lab_config=None) -> dict[str, Any]:
     return {
         CONF_SOURCE: source,
         CONF_COLOR_MODE: color_mode,
+        "brightness_model": raw["brightness_model"] if raw.get("brightness_model") in BRIGHTNESS_MODELS else "perceptual",
         CONF_POLL_RATE: poll_rate,
         CONF_UPDATE_RATE: update_rate,
         CONF_SMOOTHING: smoothing,
@@ -203,7 +207,9 @@ def normalize_overrides(raw: Any, global_settings: dict[str, Any]) -> dict[str, 
     if not isinstance(raw, dict):
         return {}
 
-    result: dict[str, Any] = {}
+    result: dict[str, Any] = normalize_ambient_options(raw, overrides=True)
+    if raw.get("brightness_model") in BRIGHTNESS_MODELS:
+        result["brightness_model"] = raw["brightness_model"]
     if CONF_COLOR_MODE in raw:
         mode = str(raw[CONF_COLOR_MODE])
         if mode in COLOR_MODES:

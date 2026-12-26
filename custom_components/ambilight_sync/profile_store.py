@@ -22,6 +22,16 @@ def profile_revision(profile_config: dict[str, Any]) -> str:
     return sha256(data.encode()).hexdigest()[:20]
 
 
+def entry_profile_revision(hass, entry) -> str:
+    """Reuse the digest until HA replaces the entry data or options."""
+    revisions = hass.data.setdefault(DOMAIN, {}).setdefault("_profile_revisions", {})
+    data, options = entry.data, entry.options
+    cached = revisions.get(entry.entry_id)
+    if cached is None or cached[0] is not data or cached[1] is not options:
+        cached = revisions[entry.entry_id] = (data, options, profile_revision(profile_config_from_entry(entry)))
+    return cached[2]
+
+
 def profile_lock(hass, entry_id: str) -> asyncio.Lock:
     locks = hass.data.setdefault(DOMAIN, {}).setdefault("_profile_locks", {})
     return locks.setdefault(entry_id, asyncio.Lock())
@@ -44,15 +54,19 @@ async def _store_profile_update(
     raw_presets = profile_config.get("presets")
     raw_presets = raw_presets if isinstance(raw_presets, dict) else {}
     for preset_id, preset in raw_presets.items():
+        existing = current["presets"].get(preset_id, {})
         if isinstance(preset, dict) and "rendering" not in preset:
-            existing = current["presets"].get(preset_id, {})
             if "rendering" in existing:
                 preset["rendering"] = deepcopy(existing["rendering"])
+        if isinstance(preset, dict) and isinstance(preset.get("rendering"), dict):
+            options = existing.get("rendering", {}).get("options")
+            if options is not None and "options" not in preset["rendering"]:
+                preset["rendering"]["options"] = deepcopy(options)
         if isinstance(preset, dict) and isinstance(preset.get("global"), dict):
-            existing = current["presets"].get(preset_id, {}).get("global", {})
-            for key in ("lab", "external_control", "external_timeout", "external_transition"):
-                if key not in preset["global"] and key in existing:
-                    preset["global"][key] = deepcopy(existing[key])
+            previous_global = existing.get("global", {})
+            for key in ("lab", "external_control", "external_timeout", "external_transition", "brightness_model"):
+                if key not in preset["global"] and key in previous_global:
+                    preset["global"][key] = deepcopy(previous_global[key])
     normalized = normalize_profile_config(profile_config)
     options = dict(entry.options)
     old_options = dict(entry.options)

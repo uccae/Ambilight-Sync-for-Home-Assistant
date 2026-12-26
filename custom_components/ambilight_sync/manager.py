@@ -8,8 +8,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
 import math
+from random import uniform
 from time import monotonic, perf_counter
 from typing import Any
+from weakref import WeakValueDictionary
 
 from haphilipsjs import AutenticationFailure, ConnectionFailure, GeneralFailure, PhilipsTV
 from homeassistant.components.light import (
@@ -28,32 +30,38 @@ from homeassistant.const import (
     STATE_UNKNOWN,
 )
 from homeassistant.core import HomeAssistant, Context, callback
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .color import (
     RGB,
+    ColorFrame,
+    SpatialFrame,
     WeightedSamples,
     adjust_saturation,
     color_distance,
     color_from_samples,
-    extract_spatial_weight_map,
+    decode_frame,
     extract_tv_preview,
     extract_zone_samples,
     stabilized_color,
     output_brightness,
-    payload_has_samples,
+    output_luminance_percent,
     payload_is_all_zero,
     rec709_luminance_percent,
     smooth_rgb,
+    spatial_geometry,
 )
 from .config_model import (
     active_preset,
     effective_settings,
     normalize_profile_config,
 )
-from .ambient import AmbientRenderer, AmbientResult, normalize_rendering
+from .ambient import (AMBIENT_BOOLEANS, AMBIENT_CHOICES, AMBIENT_RANGES,
+                      AmbientRenderer, AmbientResult, normalize_rendering)
+from .diagnostics import COLOR_TEST_SECONDS, diagnostic_frame
 from .capabilities import command_data, light_capabilities, snapshot_data
-from .room_store import get_room_store
+from .room_store import complete_transaction, get_room_store
 from .inactivity import InactivityState
 from .lab import LabRuntime
 from .dynamics import SceneDynamics, AutoResponse
@@ -105,6 +113,9 @@ _IDENTIFY_LEASE_SECONDS = 15.0
 _TV_RECOVER_AFTER_FAILURES = 3
 _TV_RECOVER_INTERVAL = 15.0
 _TV_CLOSE_TIMEOUT = 1.0
+_TV_REQUEST_TIMEOUT = 8.0
+_LIGHT_CALL_TIMEOUT = 8.0
+_LIGHT_LOCK_TIMEOUT = 10.0
 _STUCK_DIAGNOSTIC_RETRY_SECONDS = 30.0
 
 
@@ -119,11 +130,29 @@ class LightCommand:
     """Latest desired state for one light."""
 
     on: bool
-    rgb: RGB = (0, 0, 0)
+    rgb: RGB | None = (0, 0, 0)
     brightness: int = 0
     transition: float = 0.0
     adaptive_transition: bool = False
     scene_transition: bool = False
+
+
+@dataclass(slots=True)
+class QueuedLightCommand:
+    command: LightCommand
+    queued_at: float
+    received_at: float | None
+
+
+@dataclass(slots=True)
+class ZoneSamples:
+    samples: dict[str, WeightedSamples]
+    colors: dict[tuple[str, str], RGB | None]
+    luminance: dict[str, float]
+
+
+class LightOwnershipError(ValueError):
+    """The selected lights already belong to another active Sync session."""
 
 
 class AmbilightSyncManager:
@@ -140,12 +169,14 @@ class AmbilightSyncManager:
         username: str | None,
         password: str | None,
         profile_config: dict[str, Any],
+        diagnostic: bool = False,
     ) -> None:
         self.hass = hass
         self.entry = entry
         self.entry_id = entry.entry_id
         self.host = host
         self.system = system
+        self._diagnostic = diagnostic
 
         secured_transport = (
             system.get("featuring", {})
@@ -164,7 +195,6 @@ class AmbilightSyncManager:
             "system": system,
         }
         self._read_transport = entry.data.get(COLOR_TRANSPORT)
-        self.tv = self._create_tv_client()
         self._tv_failures = 0
         self._tv_reconnects = 0
         self._tv_reconnect_at = 0.0
@@ -173,6 +203,7 @@ class AmbilightSyncManager:
         self._recovery_task: asyncio.Task | None = None
         self._discovery_next_at = 0.0
         self._connection_epoch = 0
+        self._recovery_ready = asyncio.Event()
         self._inactivity = InactivityState()
         self._last_stop_reason: str | None = None
         self._black_processing_skipped = 0
@@ -190,12 +221,17 @@ class AmbilightSyncManager:
         self._effects = EffectRuntime(self._lab.config["imports"])
         self._extension_holds: set[str] = set()
         self._external_holds: dict[str, float | None] = {}
+        self._external_off: set[str] = set()
         self._external_listeners = []
         self._own_contexts = deque(maxlen=4096)
         self._own_context_ids: set[str] = set()
         self._own_reports = {}
         self._resume_transition = {}
         self._ambient_renderer: AmbientRenderer | None = None
+        self._ambient_preview_renderer: AmbientRenderer | None = None
+        self._debug_output = None
+        self._debug_task: asyncio.Task | None = None
+        self._debug_renderer: AmbientRenderer | None = None
         self._renderer_error: str | None = None
         self._render_fallback_active = False
         self._render_costs: deque[float] = deque(maxlen=30)
@@ -209,8 +245,12 @@ class AmbilightSyncManager:
         # completion instead of flooding a slow light and letting latest-wins
         # collapse the entire fade into a final OFF command.
         self._light_result_events: dict[str, asyncio.Event] = {}
-        self._pending: dict[str, LightCommand] = {}
+        self._pending: dict[str, QueuedLightCommand] = {}
         self._snapshot: dict[str, LightSnapshot] = {}
+        self._touched_lights: set[str] = set()
+        self._claimed_lights: set[str] = set()
+        self._restoring = False
+        self._retiring_lights: set[str] = set()
 
         self._smoothed: dict[str, tuple[float, float, float]] = {}
         self._last_queued: dict[str, LightCommand] = {}
@@ -230,12 +270,15 @@ class AmbilightSyncManager:
 
         self._previews: dict[str, dict[str, Any]] = {}
         self._tv_preview_payload: Any = None
-        self._spatial_maps: dict[str, list[dict[str, Any]]] = {}
+        self._spatial_maps: dict[str, SpatialFrame] = {}
+        self._spatial_geometry: dict[str, tuple[tuple, list[dict[str, Any]]]] = {}
+        self._tv_preview: dict[str, list[list[int]]] | None = None
 
         # Error domains are intentionally separate so one bad bulb cannot mute
         # TV diagnostics or another light's warning.
         self._tv_last_error: str | None = None
         self._light_last_errors: dict[str, str] = {}
+        self._last_restore_error: str | None = None
         self._tv_last_error_log_at = 0.0
         self._light_last_error_log_at: dict[str, float] = {}
         self._light_error_count: dict[str, int] = defaultdict(int)
@@ -246,6 +289,8 @@ class AmbilightSyncManager:
         self._successful_times: dict[str, deque[float]] = defaultdict(deque)
         self._latency_samples: dict[str, deque[float]] = defaultdict(deque)
         self._last_latency_ms: dict[str, float] = {}
+        self._last_timing: dict[str, dict[str, float]] = {}
+        self._frame_received_at: float | None = None
         self._replaced_frames: dict[str, int] = defaultdict(int)
 
         # Philips occasionally reports processed=all zero while Follow Video is
@@ -260,17 +305,18 @@ class AmbilightSyncManager:
         self._closed = False
         self._light_available: dict[str, bool] = {}
         self._excluded: set[str] = set()
-        self._output_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._handoff: set[str] = set()
         self._handoff_until: dict[str, float] = {}
+        self._color_handoff: dict[str, tuple[float, int, RGB | None]] = {}
         self._command_epoch: dict[str, int] = defaultdict(int)
         self._identify_task: asyncio.Task | None = None
         self._identify_entity: str | None = None
         self._identify_owner: str | None = None
         self._identify_hold_until: float | None = None
+        self.tv = None if diagnostic else self._create_tv_client()
 
     def _load_active_preset(self) -> None:
-        if room_store := get_room_store(self.hass):
+        if not self._diagnostic and (room_store := get_room_store(self.hass)):
             self._profile_config = room_store.attach(self.entry_id, self._profile_config)
         preset_id, preset = active_preset(self._profile_config)
         self.active_preset_id = preset_id
@@ -288,6 +334,11 @@ class AmbilightSyncManager:
             }
             for entity_id, config in dict(preset.get("lights", {})).items()
         }
+        self._light_ids = sorted(self.light_configs)
+        self._light_settings = {
+            entity_id: effective_settings(self.global_settings, config["overrides"])
+            for entity_id, config in self.light_configs.items()
+        }
 
     @property
     def is_running(self) -> bool:
@@ -295,10 +346,14 @@ class AmbilightSyncManager:
 
     @property
     def last_error(self) -> str | None:
+        if not self._running and self._last_restore_error:
+            return self._last_restore_error
         if self._tv_last_error:
             return self._tv_last_error
         if self._renderer_error:
             return self._renderer_error
+        if self._last_restore_error:
+            return self._last_restore_error
         if self._light_last_errors:
             entity_id = next(iter(self._light_last_errors))
             return f"{entity_id}: {self._light_last_errors[entity_id]}"
@@ -336,12 +391,18 @@ class AmbilightSyncManager:
 
     @property
     def previews(self) -> dict[str, dict[str, Any]]:
-        return {entity_id: dict(value) for entity_id, value in self._previews.items()}
+        previews = {entity_id: dict(value) for entity_id, value in self._previews.items()}
+        for preview in previews.values():
+            if isinstance(spatial := preview.get("spatial_map"), SpatialFrame):
+                preview["spatial_map"] = spatial.preview()
+        return previews
 
     @property
     def tv_preview(self) -> dict[str, list[list[int]]] | None:
         # Serialize only when the panel requests it, outside the TV polling work.
-        return extract_tv_preview(self._tv_preview_payload)
+        if self._tv_preview is None and self._tv_preview_payload is not None:
+            self._tv_preview = extract_tv_preview(self._tv_preview_payload)
+        return self._tv_preview
 
     @property
     def diagnostics(self) -> dict[str, Any]:
@@ -369,6 +430,7 @@ class AmbilightSyncManager:
                 "replaced_frames": int(self._replaced_frames.get(entity_id, 0)),
                 "last_latency_ms": round(self._last_latency_ms.get(entity_id, 0.0), 1),
                 "avg_latency_ms": round(avg_latency, 1),
+                **self._last_timing.get(entity_id, {}),
                 "errors": int(self._light_error_count.get(entity_id, 0)),
                 "scene_cuts": int(self._scene_cut_count.get(entity_id, 0)),
                 "scene_cut_score": round(self._last_scene_cut_score.get(entity_id, 0.0), 1),
@@ -425,12 +487,11 @@ class AmbilightSyncManager:
         }
 
     def _settings_for_light(self, entity_id: str) -> dict[str, Any]:
-        config = self.light_configs.get(entity_id, {})
-        return effective_settings(self.global_settings, config.get("overrides", {}))
+        return self._light_settings[entity_id]
 
     async def async_start(self) -> None:
         async with self._lifecycle_lock:
-            await self._async_start_locked()
+            await complete_transaction(self._async_start_locked())
 
     async def _async_start_locked(self) -> None:
         if self._closed:
@@ -442,24 +503,29 @@ class AmbilightSyncManager:
             self._tv_last_error = "No lights configured. Open the Ambilight Sync sidebar panel."
             return
 
+        conflicts = self.light_configs.keys() & self._peer_claims()
+        if conflicts:
+            self._tv_last_error = self._conflict_message(conflicts)
+            raise ServiceValidationError(self._tv_last_error)
+
         await self._cancel_identify()
-        self._snapshot_lights()
+        # Claim only after the await, so another Start cannot slip in.
+        conflicts = self.light_configs.keys() & self._peer_claims()
+        if conflicts:
+            self._tv_last_error = self._conflict_message(conflicts)
+            raise ServiceValidationError(self._tv_last_error)
+        self._claimed_lights.update(self.light_configs)
         self._reset_runtime_state()
+        self._snapshot_lights()
         self._tv_last_error = None
         self._light_last_errors.clear()
+        self._last_restore_error = None
         self._running = True
         self._last_stop_reason = None
         self._listen_external()
 
         for entity_id in self._all_lights():
-            event = asyncio.Event()
-            self._light_events[entity_id] = event
-            self._light_result_events[entity_id] = asyncio.Event()
-            self._worker_tasks[entity_id] = self.entry.async_create_background_task(
-                self.hass,
-                self._light_worker(entity_id, event),
-                f"{self.entry_id} Ambilight light {entity_id}",
-            )
+            self._start_light_worker(entity_id)
 
         self._task = self.entry.async_create_background_task(
             self.hass, self._run_loop(), f"{self.entry_id} Ambilight sync"
@@ -467,7 +533,7 @@ class AmbilightSyncManager:
 
     async def async_stop(self, *, restore: bool | None = None) -> None:
         async with self._lifecycle_lock:
-            await self._async_stop_locked(restore=restore)
+            await complete_transaction(self._async_stop_locked(restore=restore))
             self._last_stop_reason = "manual"
 
     async def _async_stop_locked(self, *, restore: bool | None = None) -> None:
@@ -480,7 +546,9 @@ class AmbilightSyncManager:
         ):
             return
         self._running = False
-        self._stop_external_listeners()
+        self._restoring = self.restore_on_stop if restore is None else restore
+        if self._restoring and not self._external_listeners:
+            self._listen_external()
         self._connection_epoch += 1
         self._connection_state = "idle"
 
@@ -490,6 +558,9 @@ class AmbilightSyncManager:
             self._task = None
         tasks.extend(self._worker_tasks.values())
         tasks.extend(self._fade_tasks.values())
+        if self._debug_task is not None:
+            tasks.append(self._debug_task)
+            self.stop_color_test(replay=False)
         if self._stuck_diag_task is not None:
             tasks.append(self._stuck_diag_task)
             self._stuck_diag_task = None
@@ -509,24 +580,39 @@ class AmbilightSyncManager:
         self._pending.clear()
         self._black_faded.clear()
 
-        should_restore = self.restore_on_stop if restore is None else restore
-        if should_restore:
-            await self._restore_lights()
-        self._snapshot.clear()
-        self._reset_runtime_state(clear_previews=False)
+        try:
+            if self._restoring:
+                await self._restore_lights()
+        finally:
+            self._restoring = False
+            self._stop_external_listeners()
+            self._snapshot.clear()
+            self._touched_lights.clear()
+            self._claimed_lights.clear()
+            self._reset_runtime_state(clear_previews=False)
 
     async def async_shutdown(self) -> None:
         async with self._lifecycle_lock:
             if self._closed:
                 return
-            await self._cancel_identify()
-            await self._async_stop_locked(restore=False)
-            self._closed = True
-            await self.tv.session.aclose()
+            async def close() -> None:
+                try:
+                    await self._async_stop_locked(restore=False)
+                finally:
+                    self._closed = True
+                    await self._close_tv_client(self.tv)
+
+            await complete_transaction(close())
 
     async def async_apply_profile_config(self, profile_config: dict[str, Any]) -> None:
         async with self._lifecycle_lock:
-            await self._async_apply_profile_config_locked(profile_config)
+            await complete_transaction(self._async_apply_profile_config_locked(profile_config))
+            if isinstance(self.hass, HomeAssistant):
+                async_dispatcher_send(self.hass, f"ambilight_sync_{self.entry_id}_state")
+
+    @property
+    def preset_names(self) -> dict[str, str]:
+        return {key: preset["name"] for key, preset in self._profile_config["presets"].items()}
 
     async def _async_apply_profile_config_locked(self, profile_config: dict[str, Any]) -> None:
         """Apply profile configuration without changing the latest-wins transport."""
@@ -550,7 +636,14 @@ class AmbilightSyncManager:
         old_lights = set(self.light_configs)
         new_lights = set(dict(new_preset.get("lights", {})))
         was_running = self._running
+        if was_running:
+            conflicts = new_lights & self._peer_claims()
+            if conflicts:
+                raise LightOwnershipError(self._conflict_message(conflicts))
+            self._claimed_lights.update(new_lights)
+            self._retiring_lights.update(old_lights - new_lights)
 
+        self.stop_color_test(replay=False)
         self._profile_config = normalized
         self._load_active_preset()
         if self._lab.config != self.global_settings.get("lab"):
@@ -567,22 +660,63 @@ class AmbilightSyncManager:
                 self._handoff.update(self._extension_holds)
                 self._extension_holds.clear()
         if was_running:
-            self._listen_external()
+            self._update_external_policy(old_preset["global"])
         if any(old_preset["global"].get(key) != self.global_settings.get(key) for key in (CONF_INACTIVITY_MODE, CONF_INACTIVITY_TIMEOUT, CONF_INACTIVE_POLL_RATE)):
             self._inactivity.reset()
 
+        color_keys = {"brightness_model", CONF_BRIGHTNESS, CONF_MINIMUM_BRIGHTNESS, CONF_INTENSITY, CONF_SATURATION}
+        render_keys = color_keys | AMBIENT_RANGES.keys() | AMBIENT_CHOICES.keys() | AMBIENT_BOOLEANS
+        old_lab, new_lab = old_preset["global"]["lab"], new_preset["global"]["lab"]
+        calibration_keys = {"calibration_enabled", "calibration_settings"}
+        calibration_changed = any(old_lab[key] != new_lab[key] for key in calibration_keys)
+        def without_render_overrides(lights):
+            return {entity: {**light, "overrides": {k: v for k, v in light["overrides"].items()
+                                                    if k not in render_keys}}
+                    for entity, light in lights.items()}
         rendering_only = (
-            old_lights == new_lights
-            and old_preset.get("global") == new_preset.get("global")
-            and old_preset.get("lights") == new_preset.get("lights")
-            and old_preset.get("rendering") != new_preset.get("rendering")
+            old_preset_id == new_preset_id
+            and old_lights == new_lights
+            and all(value == new_preset["global"][key] for key, value in old_preset["global"].items()
+                    if key not in color_keys and key != "lab")
+            and all(value == new_lab[key] for key, value in old_lab.items() if key not in calibration_keys)
+            and without_render_overrides(old_preset["lights"]) == without_render_overrides(new_preset["lights"])
         )
         if rendering_only:
             # A mode/room edit owns neither the original snapshot nor black
             # timers. Keep the same producer/workers and normal rate timestamp.
-            self._reset_renderer()
-            self._invalidate_renderer_targets()
-            self._handoff.update(new_lights)
+            affected = new_lights.copy()
+            level_changes = set()
+            if old_preset["rendering"]["mode"] == self.rendering_config["mode"]:
+                affected.clear()
+                if self._ambient_renderer is not None:
+                    affected.update(self._ambient_renderer.configure(self.rendering_config, self.light_configs))
+                for entity in new_lights:
+                    overrides = old_preset["lights"][entity]["overrides"]
+                    if calibration_changed or any(
+                        overrides.get(key, old_preset["global"][key]) != self._light_settings[entity][key]
+                        for key in color_keys
+                    ):
+                        affected.add(entity)
+                        level_changes.add(entity)
+            else:
+                self._reset_renderer()
+            self._invalidate_renderer_targets(affected, preserve_smoothed=True)
+            self._handoff.update(affected)
+            if was_running:
+                now = monotonic()
+                for entity in level_changes:
+                    state = self.hass.states.get(entity)
+                    if state is None or state.state != STATE_ON or self._black_state.get(entity):
+                        continue
+                    caps = light_capabilities(state)
+                    if caps["brightness"] and not caps["transition"]:
+                        previous = self._last_successful.get(entity)
+                        if previous and previous.on:
+                            level, rgb = previous.brightness, previous.rgb
+                        else:
+                            level, rgb = state.attributes.get(ATTR_BRIGHTNESS), state.attributes.get("rgb_color")
+                        if level is not None:
+                            self._color_handoff[entity] = now, level, rgb
             return
 
         # A live preset change changes ownership only for the set difference.
@@ -591,43 +725,55 @@ class AmbilightSyncManager:
         if was_running:
             removed = old_lights - new_lights
             added = new_lights - old_lights
-            if self._identify_entity in removed:
-                await self._cancel_identify()
             fades = list(self._fade_tasks.values())
             for entity_id in old_lights | new_lights:
                 self._cancel_black_flow(entity_id, reason="preset change")
-            if fades:
-                await asyncio.gather(*fades, return_exceptions=True)
-            for entity_id in removed:
-                task = self._worker_tasks.pop(entity_id, None)
-                if task:
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
-                self._pending.pop(entity_id, None)
-                if old_preset["global"].get(CONF_RESTORE_ON_STOP) and not self._output_blocked(entity_id):
-                    await self._restore_entities({entity_id}, transition=.4)
-                self._snapshot.pop(entity_id, None)
-                self._light_events.pop(entity_id, None)
-                self._light_result_events.pop(entity_id, None)
-                self._forget_light_target(entity_id)
-                self._light_last_errors.pop(entity_id, None)
-                self._handoff.discard(entity_id)
-                self._handoff_until.pop(entity_id, None)
-            for entity_id in added:
-                if not self._output_blocked(entity_id):
-                    self._capture_light(entity_id)
-                self._start_light_worker(entity_id)
-            for entity_id in old_lights | new_lights:
                 self._command_epoch[entity_id] += 1
                 self._pending.pop(entity_id, None)
                 self._last_queued.pop(entity_id, None)
                 self._last_selected_raw.pop(entity_id, None)
                 self._black_state.pop(entity_id, None)
-                self._black_since.pop(entity_id, None)
-                self._black_faded.discard(entity_id)
+                self._color_handoff.pop(entity_id, None)
+
+            removed_workers = [
+                task for entity_id in removed
+                if (task := self._worker_tasks.pop(entity_id, None)) is not None
+            ]
+            for task in removed_workers:
+                task.cancel()
+
+            # Switch render state before waiting for removed lamps to restore.
+            # Common and added lamps can render the new preset as soon as the
+            # next frame arrives, even if a removed adapter is still busy.
             self._handoff.update(new_lights)
-            self._reset_renderer()
+            if self._ambient_renderer is not None and self.rendering_config["mode"] == "ambient":
+                self._ambient_renderer.configure(self.rendering_config, self.light_configs)
+                self._ambient_renderer.reset_temporal()
+            else:
+                self._reset_renderer()
             self._previews = {e: p for e, p in self._previews.items() if e in new_lights}
+            for entity_id in added:
+                if not self._output_blocked(entity_id):
+                    self._capture_light(entity_id)
+                self._start_light_worker(entity_id)
+
+            if self._identify_entity in removed:
+                await self._cancel_identify()
+            if fades or removed_workers:
+                await asyncio.gather(*fades, *removed_workers, return_exceptions=True)
+            if old_preset["global"].get(CONF_RESTORE_ON_STOP):
+                await self._restore_entities(removed, transition=.4)
+            for entity_id in removed:
+                self._snapshot.pop(entity_id, None)
+                self._touched_lights.discard(entity_id)
+                self._light_events.pop(entity_id, None)
+                self._light_result_events.pop(entity_id, None)
+                self._forget_light_target(entity_id)
+                self._forget_removed_light(entity_id)
+            self._retiring_lights.difference_update(removed)
+            self._claimed_lights.difference_update(removed)
+            if self.global_settings["external_control"] == "continue":
+                self._stop_external_listeners()
             return
 
         self._reset_renderer()
@@ -661,12 +807,14 @@ class AmbilightSyncManager:
         )
 
     def _reset_runtime_state(self, *, clear_previews: bool = True) -> None:
+        self.stop_color_test(replay=False)
         self._lab.reset()
         self._scene.reset()
         self._response.reset()
         self._effects.reset()
         self._extension_holds.clear()
         self._external_holds.clear()
+        self._external_off.clear()
         self._own_contexts.clear()
         self._own_context_ids.clear()
         self._own_reports.clear()
@@ -674,6 +822,7 @@ class AmbilightSyncManager:
         self._command_epoch.clear()
         self._handoff.clear()
         self._handoff_until.clear()
+        self._color_handoff.clear()
         self._reset_renderer()
         self._smoothed.clear()
         self._last_queued.clear()
@@ -692,10 +841,19 @@ class AmbilightSyncManager:
         self._successful_times.clear()
         self._latency_samples.clear()
         self._last_latency_ms.clear()
+        self._last_timing.clear()
+        self._frame_received_at = None
         self._replaced_frames.clear()
         self._light_error_count.clear()
         self._spatial_maps.clear()
+        self._spatial_geometry.clear()
         self._light_available.clear()
+        self._light_last_error_log_at.clear()
+        self._retiring_lights.clear()
+        self._tv_failures = 0
+        self._tv_reconnect_at = 0
+        self._discovery_next_at = 0
+        self._recovery_ready.clear()
         self._stuck_processed_black_since = None
         self._stuck_processed_warned = False
         self._stuck_diag_retry_at = 0.0
@@ -703,9 +861,10 @@ class AmbilightSyncManager:
         if clear_previews:
             self._previews.clear()
             self._tv_preview_payload = None
+            self._tv_preview = None
 
     def _all_lights(self) -> list[str]:
-        return sorted(self.light_configs)
+        return self._light_ids
 
     def _coordination(self) -> dict:
         data = getattr(self.hass, "data", None)
@@ -714,8 +873,33 @@ class AmbilightSyncManager:
         return data.setdefault("ambilight_sync", {})
 
     def _output_lock(self, entity_id):
-        locks = self._coordination().setdefault("_output_locks", self._output_locks)
-        return locks.setdefault(entity_id, asyncio.Lock())
+        domain_data = self._coordination()
+        locks = domain_data.get("_output_locks")
+        if locks is None:
+            locks = domain_data["_output_locks"] = WeakValueDictionary()
+        lock = locks.get(entity_id)
+        if lock is None:
+            lock = locks[entity_id] = asyncio.Lock()
+        return lock
+
+    def _peer_claims(self) -> set[str]:
+        return set().union(*(m._claimed_lights for m in self._related_managers() if m is not self))
+
+    @staticmethod
+    def _conflict_message(entities: set[str]) -> str:
+        return "Another active Ambilight Sync TV controls: " + ", ".join(sorted(entities))
+
+    def _forget_removed_light(self, entity_id: str) -> None:
+        for values in (
+            self._command_epoch, self._external_holds, self._own_reports, self._resume_transition,
+            self._light_available, self._light_last_errors, self._light_last_error_log_at,
+            self._light_error_count, self._queued_times, self._successful_times,
+            self._latency_samples, self._last_latency_ms, self._last_timing, self._replaced_frames,
+            self._scene_cut_count, self._last_scene_cut_score, self._spatial_maps, self._spatial_geometry,
+        ):
+            values.pop(entity_id, None)
+        self._handoff.discard(entity_id)
+        self._external_off.discard(entity_id)
 
     def _is_excluded(self, entity_id):
         store = get_room_store(self.hass)
@@ -723,7 +907,7 @@ class AmbilightSyncManager:
 
     def _output_blocked(self, entity_id):
         data = self._coordination()
-        return entity_id in self._external_holds or self._is_excluded(entity_id) or entity_id in data.get("_identifying", {}) or entity_id in data.get("_participation_pending", set()) or entity_id == self._identify_entity
+        return entity_id in self._external_holds or self._is_excluded(entity_id) or entity_id in data.get("_identifying", {}) or entity_id in data.get("_participation_pending", ()) or entity_id == self._identify_entity
 
     def _related_managers(self):
         others = [m for m in self._coordination().values() if isinstance(m, AmbilightSyncManager)]
@@ -748,7 +932,7 @@ class AmbilightSyncManager:
         self._extension_holds.discard(entity_id)
         self._command_epoch[entity_id] += 1
         for values in (self._pending, self._last_queued, self._last_successful,
-                       self._last_normal_queued_at, self._smoothed, self._last_selected_raw, self._last_nonblack_rgb, self._handoff_until,
+                       self._last_normal_queued_at, self._smoothed, self._last_selected_raw, self._last_nonblack_rgb, self._handoff_until, self._color_handoff,
                        self._black_state, self._black_since):
             values.pop(entity_id, None)
         self._black_faded.discard(entity_id)
@@ -758,6 +942,10 @@ class AmbilightSyncManager:
     async def async_set_participating(self, entity_id: str, participating: bool):
         """Drain this light before handing it to HA/manual control."""
         async with self._lifecycle_lock:
+            # Repeated requests from another panel must preserve the baseline.
+            if (participating and entity_id in self._snapshot
+                    and entity_id not in self._excluded and entity_id not in self._external_holds):
+                return
             if self._identify_entity == entity_id:
                 await self._cancel_identify()
             task = self._fade_tasks.get(entity_id)
@@ -766,19 +954,26 @@ class AmbilightSyncManager:
                 await asyncio.gather(task, return_exceptions=True)
             if participating:
                 self._external_holds.pop(entity_id, None)
-                self._resume_transition[entity_id] = float(self.global_settings.get("external_transition", 2))
+                self._external_off.discard(entity_id)
+                if self._running and entity_id in self.light_configs:
+                    self._resume_transition[entity_id] = float(self.global_settings.get("external_transition", 2))
                 self._excluded.discard(entity_id)
             else:
                 self._excluded.add(entity_id)
-            self._forget_light_target(entity_id)
-            async with self._output_lock(entity_id):
+            if self._running and entity_id in self.light_configs:
+                self._forget_light_target(entity_id)
                 if not participating:
                     self._snapshot.pop(entity_id, None)
-                elif self._running and entity_id in self.light_configs:
-                    self._capture_light(entity_id)
-                    self._handoff.add(entity_id)
+                    self._touched_lights.discard(entity_id)
+                async with asyncio.timeout(_LIGHT_LOCK_TIMEOUT), self._output_lock(entity_id):
+                    if participating:
+                        self._capture_light(entity_id)
+                        self._handoff.add(entity_id)
             if participating and self._running and self._tv_preview_payload is not None:
                 self._queue_colors(self._tv_preview_payload)
+
+    def under_manual_control(self, entity_id: str) -> bool:
+        return any(entity_id in peer._external_holds for peer in self._related_managers())
 
     async def async_identify(self, entity_id: str | None, owner: str, *, hold: bool = False, renew: bool = False):
         async with self._lifecycle_lock:
@@ -796,6 +991,9 @@ class AmbilightSyncManager:
             if renew:
                 return
             await self._cancel_identify()
+            if self.under_manual_control(entity_id):
+                # The editor may still select the lamp without taking manual control.
+                return
             state = self.hass.states.get(entity_id)
             if state is None or state.state not in (STATE_ON, STATE_OFF):
                 raise ValueError("Light entity is unavailable")
@@ -841,8 +1039,12 @@ class AmbilightSyncManager:
     async def _identify_light(self, entity_id, owner, *, hold=False):
         snapshot = None
         try:
-            async with self._output_lock(entity_id):
+            async with asyncio.timeout(_LIGHT_LOCK_TIMEOUT), self._output_lock(entity_id):
+                if self.under_manual_control(entity_id):
+                    return
                 state = self.hass.states.get(entity_id)
+                if state is None or state.state not in (STATE_ON, STATE_OFF):
+                    return
                 snapshot = LightSnapshot(state.state, dict(state.attributes))
                 caps = light_capabilities(state)
                 async with asyncio.timeout(3):
@@ -880,11 +1082,12 @@ class AmbilightSyncManager:
             try:
                 resumable = [m for m in self._related_managers() if m._running and entity_id in m.light_configs
                              and not m._is_excluded(entity_id) and m._tv_preview_payload is not None]
-                if snapshot is not None and not resumable and not any(entity_id in m._external_holds for m in self._related_managers()):
-                    async with self._output_lock(entity_id), asyncio.timeout(3):
+                if snapshot is not None and not resumable and not self.under_manual_control(entity_id):
+                    async with asyncio.timeout(_LIGHT_LOCK_TIMEOUT), self._output_lock(entity_id):
                         data = snapshot_data(entity_id, self.hass.states.get(entity_id), snapshot, .25)
-                        await self._call_light("turn_on" if snapshot.state == STATE_ON else "turn_off",
-                            data if snapshot.state == STATE_ON else {"entity_id": entity_id})
+                        async with asyncio.timeout(3):
+                            await self._call_light("turn_on" if snapshot.state == STATE_ON else "turn_off",
+                                data if snapshot.state == STATE_ON else {"entity_id": entity_id})
             except Exception as exc:
                 self._light_last_errors[entity_id] = f"Identify restore failed: {exc}"
             finally:
@@ -895,54 +1098,123 @@ class AmbilightSyncManager:
                         m._handoff.add(entity_id)
                         m._queue_colors(m._tv_preview_payload)
 
+    def _can_send(self, entity_id, epoch):
+        return (
+            self._running and entity_id in self._claimed_lights
+            and epoch == self._command_epoch.get(entity_id)
+            and entity_id in self.light_configs and entity_id not in self._extension_holds
+            and not self._output_blocked(entity_id)
+        )
+
     async def _send_sync_command(self, entity_id, command, epoch):
-        async with self._output_lock(entity_id):
-            if epoch != self._command_epoch[entity_id] or self._output_blocked(entity_id) or entity_id in self._extension_holds or entity_id not in self.light_configs:
-                return False
+        async with asyncio.timeout(_LIGHT_LOCK_TIMEOUT), self._output_lock(entity_id):
+            if not self._can_send(entity_id, epoch):
+                return None
             state = self.hass.states.get(entity_id)
             if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
                 raise RuntimeError("Light entity is unavailable")
-            data = command_data(entity_id, state, command.rgb, command.brightness, command.transition) if command.on else {ATTR_ENTITY_ID: entity_id}
-            adaptive = command.adaptive_transition and ATTR_BRIGHTNESS in data and ATTR_TRANSITION in data
-            if adaptive:
-                # Only the worker knows which target survived the latest-wins queue.
-                previous = self._last_successful.get(entity_id)
-                if previous is not None:
-                    previous_level = previous.brightness if previous.on else 0
-                else:
-                    previous_level = 0 if state.state == STATE_OFF else state.attributes.get(ATTR_BRIGHTNESS)
-                data[ATTR_TRANSITION] = self._response.brightness_transition(
-                    entity_id, command.transition, previous_level, command.brightness,
-                    scene_transition=command.scene_transition,
-                )
-            started = monotonic()
-            await self._call_light(SERVICE_TURN_ON if command.on else SERVICE_TURN_OFF, data)
+            data = self._light_command_data(entity_id, state, command)
+            timing = await self._call_light(
+                SERVICE_TURN_ON if command.on else SERVICE_TURN_OFF, data,
+                sync_epoch=epoch,
+            )
+            if timing is None:
+                return None
+            started, finished = timing
             if epoch == self._command_epoch[entity_id]:
                 if ATTR_TRANSITION in data and self._response.selected(entity_id):
                     self._response.transitions[entity_id] = data[ATTR_TRANSITION]
-                self._response.record(entity_id, monotonic()-started, monotonic())
-            return True
+                self._response.record(entity_id, finished - started, finished)
+            return started, finished
 
-    async def _call_light(self, service, data):
-        peers = self._related_managers()
-        if not any(m._external_listeners for m in peers):
-            await self.hass.services.async_call(LIGHT_DOMAIN, service, data, blocking=True)
-            return
-        context = Context()
-        entity = data.get("entity_id")
-        for peer in peers:
+    def _light_command_data(self, entity_id, state, command):
+        if not command.on:
+            return {ATTR_ENTITY_ID: entity_id}
+        data = command_data(entity_id, state, command.rgb, command.brightness, command.transition)
+        if command.adaptive_transition and ATTR_BRIGHTNESS in data and ATTR_TRANSITION in data:
+            previous = self._last_successful.get(entity_id)
+            if previous is not None:
+                previous_level = previous.brightness if previous.on else 0
+            else:
+                previous_level = 0 if state.state == STATE_OFF else state.attributes.get(ATTR_BRIGHTNESS)
+            data[ATTR_TRANSITION] = self._response.brightness_transition(
+                entity_id, command.transition, previous_level, command.brightness,
+                scene_transition=command.scene_transition,
+            )
+        return data
+
+    async def _call_light(self, service, data, *, sync_epoch=None, restore=False):
+        entity = data[ATTR_ENTITY_ID]
+        in_flight = self._coordination().setdefault("_light_calls", {})
+        if (previous := in_flight.get(entity)) is not None and not previous.done():
+            # A service handler can suppress cancellation. Do not send further
+            # commands to this light until that handler has actually returned.
+            raise TimeoutError("Previous light command is still finishing")
+
+        async def invoke():
+            # Recheck at dispatch, after the task has actually been scheduled.
+            if sync_epoch is not None:
+                if not self._can_send(entity, sync_epoch):
+                    return None
+            elif restore and (entity not in self._claimed_lights or self._output_blocked(entity)):
+                return None
+            if sync_epoch is not None or restore:
+                state = self.hass.states.get(entity)
+                if state is None or state.state not in (STATE_ON, STATE_OFF):
+                    raise RuntimeError("Light entity is unavailable at dispatch")
+            if sync_epoch is not None:
+                if entity not in self._snapshot:
+                    self._capture_light(entity)
+                self._touched_lights.add(entity)
+
+            log_context = self._remember_light_call(entity, service, data)
+            started = monotonic()
+            await self.hass.services.async_call(
+                LIGHT_DOMAIN, service, data, blocking=True, context=log_context,
+            )
+            return started, monotonic()
+
+        task = asyncio.create_task(invoke(), name=f"Ambilight light service {entity}")
+        in_flight[entity] = task
+
+        def finished(completed):
+            if in_flight.get(entity) is completed:
+                in_flight.pop(entity)
+            if not completed.cancelled():
+                completed.exception()
+
+        task.add_done_callback(finished)
+        try:
+            await asyncio.wait({task}, timeout=_LIGHT_CALL_TIMEOUT)
+            if task.cancelled():
+                raise RuntimeError("Light adapter cancelled the service call")
+            if task.done():
+                return task.result()
+            raise TimeoutError("Light service did not finish in time")
+        finally:
+            if not task.done():
+                task.cancel()
+
+    def _remember_light_call(self, entity, service, data):
+        context = None
+        for peer in self._related_managers():
+            if not peer._external_listeners:
+                continue
+            if context is None:
+                context = Context()
             if len(peer._own_contexts) == peer._own_contexts.maxlen:
                 peer._own_context_ids.discard(peer._own_contexts[0])
             peer._own_contexts.append(context.id)
             peer._own_context_ids.add(context.id)
-            if isinstance(entity, str):
-                reports = peer._own_reports.setdefault(entity, deque(maxlen=64))
-                if not reports:
-                    state = self.hass.states.get(entity)
-                    if state is not None:
-                        reports.append(("turn_on" if state.state == STATE_ON else "turn_off", dict(state.attributes), monotonic()+float(data.get("transition", 0))+1))
-                reports.append((service, dict(data), monotonic()+float(data.get("transition", 0))+1))
-        await self.hass.services.async_call(LIGHT_DOMAIN, service, data, blocking=True, context=context)
+            if entity not in peer.light_configs and entity not in peer._retiring_lights:
+                continue
+            expires = monotonic() + float(data.get("transition", 0)) + 1
+            reports = peer._own_reports.setdefault(entity, deque(maxlen=64))
+            if not reports and (state := self.hass.states.get(entity)) is not None:
+                previous_service = "turn_on" if state.state == STATE_ON else "turn_off"
+                reports.append((previous_service, dict(state.attributes), expires))
+            reports.append((service, dict(data), expires))
+        return context
 
     def _is_own_context(self, context_id):
         return any(context_id in m._own_context_ids for m in self._related_managers())
@@ -952,9 +1224,28 @@ class AmbilightSyncManager:
             unsubscribe()
         self._external_listeners.clear()
 
+    def _update_external_policy(self, previous_settings):
+        policy = self.global_settings.get("external_control", "continue")
+        if policy == "continue":
+            held = tuple(self._external_holds)
+            self._external_holds.clear()
+            self._external_off.clear()
+            for entity in held:
+                if entity in self.light_configs and not self._is_excluded(entity):
+                    self._handoff.add(entity)
+                    self._resume_transition[entity] = float(self.global_settings["external_transition"])
+        elif policy == "release" and previous_settings.get("external_control") == "temporary":
+            self._external_holds = dict.fromkeys(self._external_holds)
+        elif policy == "temporary" and previous_settings.get("external_control") == "release":
+            resume_at = monotonic() + float(self.global_settings["external_timeout"])
+            for entity in self._external_holds.keys() - self._external_off:
+                self._external_holds[entity] = resume_at
+        self._listen_external()
+
     def _listen_external(self):
         self._stop_external_listeners()
-        if self.global_settings.get("external_control", "continue") == "continue" or not hasattr(self.hass, "bus"):
+        policy = self.global_settings.get("external_control", "continue")
+        if policy == "continue" and not (self._restoring or self._retiring_lights):
             return
 
         @callback
@@ -969,7 +1260,7 @@ class AmbilightSyncManager:
             if isinstance(entities, str):
                 entities = entities.split(",")
             if "all" in entities:
-                entities = self.light_configs
+                entities = self.light_configs.keys() | self._retiring_lights
             elif any(key in data for key in ("area_id", "device_id", "floor_id", "label_id")) or any(e.startswith("group.") for e in entities):
                 try:
                     from homeassistant.helpers import target as target_helpers
@@ -978,13 +1269,13 @@ class AmbilightSyncManager:
                 except (ImportError, AttributeError, KeyError, ValueError):
                     return  # state reports still provide the fallback
             for entity in entities:
-                if entity in self.light_configs and not self._is_excluded(entity):
+                if (entity in self.light_configs or entity in self._retiring_lights) and not self._is_excluded(entity):
                     self._release_external(entity, force_hold=service in ("turn_off", "toggle"))
 
         @callback
         def report(event):
             entity = event.data.get("entity_id")
-            if entity not in self.light_configs or self._is_own_context(event.context.id) or self._is_excluded(entity) or entity == self._identify_entity:
+            if (entity not in self.light_configs and entity not in self._retiring_lights) or self._is_own_context(event.context.id) or self._is_excluded(entity) or entity == self._identify_entity:
                 return
             old, new = event.data.get("old_state"), event.data.get("new_state")
             if not light_changed(old, new):
@@ -1012,16 +1303,18 @@ class AmbilightSyncManager:
         self._external_listeners.extend((self.hass.bus.async_listen("call_service", command), self.hass.bus.async_listen("state_changed", report)))
 
     def _release_external(self, entity, *, force_hold=False):
-        if not self._running:
+        if not self._running and not self._restoring:
             return
+        policy = self.global_settings.get("external_control", "continue")
+        if policy == "continue" and not (self._restoring or entity in self._retiring_lights):
+            return
+        if force_hold:
+            self._external_off.add(entity)
         if entity in self._external_holds:
             if force_hold:
                 self._external_holds[entity] = None
             elif self._external_holds[entity] is not None:
                 self._external_holds[entity] = monotonic()+float(self.global_settings.get("external_timeout", 60))
-            return
-        policy = self.global_settings.get("external_control", "continue")
-        if policy == "continue":
             return
         until = monotonic()+float(self.global_settings.get("external_timeout", 60)) if policy == "temporary" and not force_hold else None
         self._external_holds[entity] = until
@@ -1031,6 +1324,7 @@ class AmbilightSyncManager:
         self._cancel_black_flow(entity, reason="external control")
         self._forget_light_target(entity)
         self._snapshot.pop(entity, None)  # a later Stop must respect the new owner
+        self._touched_lights.discard(entity)
         self._previews[entity] = {"state": "external", "effects": ["external"], "output_rgb": [0,0,0], "brightness": 0}
 
     def _expire_external(self, now):
@@ -1041,6 +1335,7 @@ class AmbilightSyncManager:
             state = self.hass.states.get(entity)
             if state is None or state.state != STATE_ON:
                 self._external_holds[entity] = None
+                self._external_off.add(entity)
                 continue
             if self._is_excluded(entity):
                 continue
@@ -1054,30 +1349,28 @@ class AmbilightSyncManager:
         self._render_fallback_active = False
         self._render_costs.clear()
 
-    def _invalidate_renderer_targets(self) -> None:
-        for entity_id in self._all_lights():
+    def _invalidate_renderer_targets(self, entities=None, *, preserve_smoothed=False) -> None:
+        for entity_id in self._all_lights() if entities is None else entities:
+            # The black-flow task may already be waiting for its worker acknowledgement.
             if not self._black_state.get(entity_id, False):
                 self._command_epoch[entity_id] += 1
-        # An outstanding black transition belongs to the unchanged black-flow
-        # task, which may already be waiting for its worker acknowledgement.
-        for entity_id in list(self._pending):
-            if not self._black_state.get(entity_id, False):
                 self._pending.pop(entity_id, None)
-        for entity_id in list(self._last_queued):
-            if not self._black_state.get(entity_id, False):
                 self._last_queued.pop(entity_id, None)
-        self._last_selected_raw.clear()
-        self._smoothed.clear()
+            self._last_selected_raw.pop(entity_id, None)
+            if not preserve_smoothed:
+                self._smoothed.pop(entity_id, None)
 
-    def _render_ambient(self, payload: Any, now: float) -> AmbientResult | None:
+    def _render_ambient(self, payload: Any, now: float, source=None) -> AmbientResult | None:
         if self.rendering_config["mode"] != "ambient":
             return None
+        if source == "debug" and not self._diagnostic:
+            return self._debug_renderer.render(payload, now, source) if self._debug_renderer else None
         started = perf_counter()
         was_fallback = self._render_fallback_active
         try:
             if self._ambient_renderer is None:
-                self._ambient_renderer = AmbientRenderer(self.rendering_config)
-            result = self._ambient_renderer.render(payload, now, self.source)
+                self._ambient_renderer = AmbientRenderer(self.rendering_config, self.light_configs)
+            result = self._ambient_renderer.render(payload, now, source or self.source, trace=self._diagnostic)
             self._render_fallback_active = False
             self._renderer_error = None
         except Exception as exc:  # Fail to the established Classic path for this frame.
@@ -1099,21 +1392,122 @@ class AmbilightSyncManager:
         config = normalize_rendering({**rendering, "mode": "ambient"}, lights)
         if self._tv_preview_payload is None:
             return {"available": False, "colors": {}, "running": self._running}
-        result = AmbientRenderer(config).render(self._tv_preview_payload, monotonic(), self.source)
+        if self._ambient_preview_renderer is None:
+            self._ambient_preview_renderer = AmbientRenderer(config, lights)
+        else:
+            self._ambient_preview_renderer.configure(config, lights)
+        self._ambient_preview_renderer.reset_temporal()
+        result = self._ambient_preview_renderer.render(self._tv_preview_payload, monotonic(), self.source)
         return {"available": True, "running": self._running,
                 "colors": {entity_id: list(rgb) for entity_id, rgb in result.colors.items()},
                 "primary": {entity_id: list(rgb) for entity_id, rgb in result.primary.items()},
                 "raw_luma": result.raw_luma}
+
+    async def color_diagnostics(self, preset, entity, pattern):
+        """Run the real pipeline on an isolated manager with no TV or workers."""
+        if entity not in preset.get("lights", {}):
+            raise ValueError("Select a light in the draft preset")
+        draft = {**preset, "lights": {entity: preset["lights"][entity]},
+                 "rendering": normalize_rendering(preset.get("rendering"), preset["lights"])}
+        probe = AmbilightSyncManager(
+            self.hass, entry=self.entry, host=self.host,
+            api_version=self._tv_client_options["api_version"], system=self.system,
+            username=None, password=None, diagnostic=True,
+            profile_config={"active_preset": "debug", "presets": {"debug": draft}},
+        )
+        probe._capture_light(entity)
+        state = self.hass.states.get(entity)
+        if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN) or entity not in probe.light_configs:
+            raise ValueError("The test light is unavailable")
+        def trace(frame, source):
+            # Each source starts with fresh black, smoothing and scene history.
+            probe._reset_diagnostic_frame()
+            probe._queue_colors(frame, now=monotonic(), source=source)
+            result = dict(probe._previews.get(entity, {}))
+            result["samples"] = extract_tv_preview(frame)
+            if queued := probe._pending.get(entity):
+                command = queued.command
+                result["command"] = {
+                    "service": "light.turn_on" if command.on else "light.turn_off",
+                    "data": probe._light_command_data(entity, state, command),
+                }
+            return result
+        if pattern != "compare":
+            counts = self._tv_preview_payload.counts if self._tv_preview_payload is not None else ()
+            return {"test": trace(diagnostic_frame(pattern, counts if 0 < sum(counts) <= 400 else (16,)*4), "debug")}
+        frames, results = {}, {}
+        # A single on-demand pair, serialized with the existing TV reader.
+        async with asyncio.timeout(_TV_REQUEST_TIMEOUT*3), self._tv_lock:
+            for source, read in ((SOURCE_PROCESSED, self.tv.getAmbilightProcessed),
+                                 (SOURCE_MEASURED, self.tv.getAmbilightMeasured)):
+                try:
+                    async with asyncio.timeout(_TV_REQUEST_TIMEOUT):
+                        frame = decode_frame(await read())
+                    frames[source] = frame
+                except (GeneralFailure, RuntimeError, OSError, ValueError, TimeoutError) as exc:
+                    results[source] = {"error": str(exc) or "No response from TV"}
+        for source, frame in frames.items():
+            results[source] = trace(frame, source) if frame.pixels else {"error": "No samples"}
+        return {source: results[source] for source in (SOURCE_PROCESSED, SOURCE_MEASURED)}
+
+    def _reset_diagnostic_frame(self):
+        """Use a fresh pipeline for each still image without touching live state."""
+        self._reset_runtime_state()
+        self._lab.configure(self.global_settings["lab"])
+        self._scene.reset()
+        self._response.reset()
+        self._effects.reset()
+
+    def start_color_test(self, entity, pattern, owner):
+        if not self._running or entity not in self.light_configs or self._output_blocked(entity):
+            raise ValueError("The test requires a participating light in the running preset")
+        if self._debug_output is not None and self._debug_output[0] != owner:
+            raise ValueError("Another panel is testing a light")
+        counts = self._tv_preview_payload.counts if self._tv_preview_payload is not None else ()
+        frame = diagnostic_frame(pattern, counts if 0 < sum(counts) <= 400 else (16,)*4)
+        self.stop_color_test(owner, replay=False)
+        if self.rendering_config["mode"] == "ambient":
+            room = self.rendering_config["room"]
+            rendering = {**self.rendering_config, "room": {"tv": room["tv"], "lights": {entity: room["lights"][entity]}}}
+            self._debug_renderer = AmbientRenderer(rendering, self.light_configs)
+        self._handoff.add(entity)
+        self._debug_output = owner, entity
+        self._debug_task = self.entry.async_create_background_task(
+            self.hass, self._play_color_test(frame, entity), f"{self.entry_id} Ambilight color test",
+        )
+
+    async def _play_color_test(self, frame, entity):
+        expires = monotonic()+COLOR_TEST_SECONDS
+        try:
+            while self._running and not self._output_blocked(entity) and (now := monotonic()) < expires:
+                self._queue_colors(frame, now, source="debug", only=entity)
+                await asyncio.sleep(min(1/self.poll_rate, max(0, expires-monotonic())))
+        finally:
+            if self._debug_task is asyncio.current_task():
+                self.stop_color_test()
+
+    def stop_color_test(self, owner=None, *, replay=True):
+        if self._debug_output is None or (owner is not None and self._debug_output[0] != owner):
+            return
+        _, entity = self._debug_output
+        self._debug_output = None
+        task, self._debug_task = self._debug_task, None
+        self._debug_renderer = None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+        self._cancel_black_flow(entity, reason="end color test")
+        self._black_state.pop(entity, None)
+        self._invalidate_renderer_targets({entity}, preserve_smoothed=True)
+        self._handoff.add(entity)
+        if replay and self._running and self._tv_preview_payload is not None:
+            self._queue_colors(self._tv_preview_payload, only=entity)
 
     def _snapshot_lights(self) -> None:
         self._snapshot = {}
         for entity_id in self._all_lights():
             if self._output_blocked(entity_id):
                 continue
-            state = self.hass.states.get(entity_id)
-            if state is None:
-                continue
-            self._snapshot[entity_id] = LightSnapshot(state.state, dict(state.attributes))
+            self._capture_light(entity_id)
 
     async def _restore_lights(self) -> None:
         await self._restore_entities(set(self._snapshot), transition=float(self.global_settings.get(CONF_RESTORE_TRANSITION, 1.5)))
@@ -1133,7 +1527,7 @@ class AmbilightSyncManager:
         calls = []
         entities: list[str] = []
         for entity_id, snapshot in self._snapshot.items():
-            if entity_id not in selected or self._output_blocked(entity_id):
+            if entity_id not in selected or entity_id not in self._touched_lights or self._output_blocked(entity_id):
                 continue
             if snapshot.state not in (STATE_ON, STATE_OFF):
                 continue
@@ -1142,29 +1536,37 @@ class AmbilightSyncManager:
 
         if calls:
             results = await asyncio.gather(*calls, return_exceptions=True)
+            self._last_restore_error = None
             for entity_id, result in zip(entities, results, strict=True):
                 if isinstance(result, BaseException):
-                    self._light_last_errors[entity_id] = f"Restore failed: {result}"
-                    _LOGGER.warning("Light restore failed for %s: %s", entity_id, result)
+                    error = str(result) or type(result).__name__
+                    self._last_restore_error = f"{entity_id}: Restore failed: {error}"
+                    _LOGGER.warning("Light restore failed for %s: %s", entity_id, error)
 
     async def _restore_snapshot(self, entity_id, snapshot, transition):
-        async with self._output_lock(entity_id):
-            if self._output_blocked(entity_id):
+        async with asyncio.timeout(_LIGHT_LOCK_TIMEOUT), self._output_lock(entity_id):
+            if entity_id not in self._claimed_lights or self._output_blocked(entity_id):
                 return
             state = self.hass.states.get(entity_id)
+            if state is None or state.state not in (STATE_ON, STATE_OFF):
+                raise RuntimeError("Light is unavailable during restore")
             data = snapshot_data(entity_id, state, snapshot, transition) if snapshot.state == STATE_ON else {ATTR_ENTITY_ID: entity_id}
             if transition > 0 and light_capabilities(state)["transition"]:
                 data[ATTR_TRANSITION] = transition
-            await self._call_light(SERVICE_TURN_ON if snapshot.state == STATE_ON else SERVICE_TURN_OFF, data)
+            timing = await self._call_light(
+                SERVICE_TURN_ON if snapshot.state == STATE_ON else SERVICE_TURN_OFF, data, restore=True,
+            )
+            state = self.hass.states.get(entity_id)
+            if timing is not None and (state is None or state.state not in (STATE_ON, STATE_OFF)):
+                raise RuntimeError("Light became unavailable during restore")
 
     async def _run_loop(self) -> None:
         while self._running:
             started = monotonic()
             try:
-                payload = await self._fetch_payload()
-                now = monotonic()
+                payload, now = await self._fetch_payload()
                 self._record_timestamp(self._tv_poll_times, now)
-                all_zero = payload_is_all_zero(payload)
+                all_zero = payload.all_zero
                 self._update_stuck_processed_watch(payload, now, all_zero)
                 action = self._inactivity.observe(
                     all_zero, now,
@@ -1184,7 +1586,7 @@ class AmbilightSyncManager:
                 self._scene.reset()
                 self._response.reset()
                 self._effects.reset()
-                self._tv_last_error = str(exc)
+                self._tv_last_error = str(exc) or type(exc).__name__
                 self._log_tv_error(exc)
             except Exception as exc:  # Defensive: keep long-running sync alive.
                 self._inactivity.reset()
@@ -1192,13 +1594,33 @@ class AmbilightSyncManager:
                 self._scene.reset()
                 self._response.reset()
                 self._effects.reset()
-                self._tv_last_error = str(exc)
+                self._tv_last_error = str(exc) or type(exc).__name__
                 self._log_tv_error(exc, unexpected=True)
 
             poll_rate = max(MIN_UPDATE_RATE, min(MAX_UPDATE_RATE, self.effective_poll_rate))
             period = 1.0 / poll_rate
             elapsed = monotonic() - started
-            await asyncio.sleep(max(0.0, period - elapsed))
+            delay = self._poll_delay(period, elapsed)
+            if self._tv_failures >= _TV_RECOVER_AFTER_FAILURES and delay > 0:
+                try:
+                    async with asyncio.timeout(delay):
+                        await self._recovery_ready.wait()
+                except TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(delay)
+            self._recovery_ready.clear()
+
+    def _poll_delay(self, period: float, elapsed: float) -> float:
+        normal = max(0.0, period - elapsed)
+        if self._tv_failures < _TV_RECOVER_AFTER_FAILURES:
+            return normal
+        # Retry promptly through short interruptions, then use a capped delay.
+        # Jitter keeps several disconnected TVs from polling in lockstep.
+        if self._recovery_ready.is_set():
+            return 0.0
+        delay = min(8.0, 0.5 * 2 ** min(5, self._tv_failures - _TV_RECOVER_AFTER_FAILURES))
+        return max(normal, delay * uniform(0.85, 1.0))
 
     def _log_tv_error(self, exc: Exception, *, unexpected: bool = False) -> None:
         now = monotonic()
@@ -1258,8 +1680,9 @@ class AmbilightSyncManager:
                 self._tv_reconnects += 1
                 self._tv_reconnect_at = monotonic() + _TV_RECOVER_INTERVAL
                 self._connection_state = "reconnecting"
+                self._recovery_ready.set()
                 recovered = None
-                await self._close_tv_client(previous)
+                await complete_transaction(self._close_tv_client(previous))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1278,7 +1701,7 @@ class AmbilightSyncManager:
         except Exception as exc:
             _LOGGER.debug("Philips client cleanup failed: %s", exc)
 
-    async def _fetch_payload(self) -> Any:
+    async def _fetch_payload(self) -> tuple[ColorFrame, float]:
         async with self._tv_lock:
             try:
                 if (
@@ -1291,12 +1714,15 @@ class AmbilightSyncManager:
                     # current client for Stop/Shutdown to own and close.
                     self.tv = self._create_tv_client()
                     self._tv_reconnects += 1
-                    await self._close_tv_client(previous)
-                if self.source == SOURCE_MEASURED:
-                    payload = await self.tv.getAmbilightMeasured()
-                else:
-                    payload = await self.tv.getAmbilightProcessed()
-                if not payload_has_samples(payload):
+                    await complete_transaction(self._close_tv_client(previous))
+                async with asyncio.timeout(_TV_REQUEST_TIMEOUT):
+                    if self.source == SOURCE_MEASURED:
+                        payload = await self.tv.getAmbilightMeasured()
+                    else:
+                        payload = await self.tv.getAmbilightProcessed()
+                received_at = monotonic()
+                frame = decode_frame(payload)
+                if not frame.pixels:
                     raise GeneralFailure(
                         f"Philips Ambilight {self.source} returned no valid color samples"
                     )
@@ -1309,7 +1735,7 @@ class AmbilightSyncManager:
             self._tv_failures = 0
             self._last_tv_success = datetime.now(timezone.utc).isoformat()
             self._connection_state = "connected"
-            return payload
+            return frame, received_at
 
     def _update_stuck_processed_watch(self, payload: Any, now: float, all_zero: bool | None = None) -> None:
         if self.source != SOURCE_PROCESSED or not (payload_is_all_zero(payload) if all_zero is None else all_zero):
@@ -1421,13 +1847,18 @@ class AmbilightSyncManager:
         x = float(config.get(CONF_POSITION_X, 0.0))
         y = float(config.get(CONF_POSITION_Y, 0.0))
         falloff = float(config.get(CONF_POSITION_FALLOFF, 45.0))
-        weight_map = extract_spatial_weight_map(payload, x, y, falloff)
-        self._spatial_maps[entity_id] = weight_map
-        samples = [
-            (tuple(item["rgb"]), float(item["weight"]))  # type: ignore[arg-type]
-            for item in weight_map
-            if item["active"]
-        ]
+        frame = decode_frame(payload)
+        key = (frame.counts, x, y, falloff)
+        cached = self._spatial_geometry.get(entity_id)
+        if cached is None or cached[0] != key:
+            cached = self._spatial_geometry[entity_id] = (
+                key, spatial_geometry(frame.counts, x, y, falloff),
+            )
+        geometry = cached[1]
+        self._spatial_maps[entity_id] = SpatialFrame(geometry, frame.pixels)
+        samples = [(rgb, segment["weight"])
+                   for rgb, segment in zip(frame.pixels, geometry, strict=True)
+                   if segment["active"]]
         if frame_cache is not None:
             frame_cache[entity_id] = samples
         return samples
@@ -1444,25 +1875,25 @@ class AmbilightSyncManager:
         )
         return max(0.0, min(100.0, max(rgb_delta, luma_delta)))
 
+    @staticmethod
+    def _zone_samples(payload, settings, cache: dict[float, ZoneSamples]) -> ZoneSamples:
+        corner = float(settings.get(CONF_CORNER_INFLUENCE, 0.0))
+        zones = cache.get(corner)
+        if zones is None:
+            zones = cache[corner] = ZoneSamples(extract_zone_samples(payload, corner), {}, {})
+        return zones
+
     def _selected_color(
         self,
         entity_id: str,
         payload: Any,
         settings: dict[str, Any],
-        samples_cache: dict[float, dict[str, WeightedSamples]],
+        samples_cache: dict[float, ZoneSamples],
         spatial_cache: dict[str, WeightedSamples] | None = None,
     ) -> RGB | None:
         config = self.light_configs.get(entity_id)
         if not config:
             return None
-
-        corner = float(settings.get(CONF_CORNER_INFLUENCE, 0.0))
-        samples_by_zone = samples_cache.get(corner)
-        if samples_by_zone is None:
-            samples_by_zone = extract_zone_samples(payload, corner)
-            samples_cache[corner] = samples_by_zone
-        if not samples_by_zone:
-            raise RuntimeError("TV returned no Ambilight color data")
 
         mode = str(settings[CONF_COLOR_MODE])
         if str(config.get(CONF_POSITION_MODE, "manual")) == POSITION_MODE_SPATIAL:
@@ -1483,25 +1914,31 @@ class AmbilightSyncManager:
                 )
             return selected
 
-        fallback = samples_by_zone.get(ZONE_ALL)
+        zones = self._zone_samples(payload, settings, samples_cache)
+        samples_by_zone = zones.samples
+        if not samples_by_zone:
+            raise RuntimeError("TV returned no Ambilight color data")
+
         source_colors: list[tuple[RGB, float]] = []
-        debug_sources: list[str] = []
+        debug_sources: list[str] | None = [] if _LOGGER.isEnabledFor(logging.DEBUG) else None
         for source in self._mapping_sources(config):
             zone = str(source.get("zone", ZONE_ALL))
             weight = float(source.get("weight", 0.0))
             if weight <= 0:
                 continue
-            samples = samples_by_zone.get(zone, fallback)
-            if not samples:
-                continue
-            color = color_from_samples(samples, mode)
+            sample_zone = zone if zone in samples_by_zone else ZONE_ALL
+            key = (sample_zone, mode)
+            if key not in zones.colors:
+                zones.colors[key] = color_from_samples(samples_by_zone.get(sample_zone, []), mode)
+            color = zones.colors[key]
             if color is None:
                 continue
             source_colors.append((color, weight))
-            debug_sources.append(f"{zone}:{weight:g}%={color}")
+            if debug_sources is not None:
+                debug_sources.append(f"{zone}:{weight:g}%={color}")
 
         selected = self._mix_rgb(source_colors)
-        if selected is not None:
+        if selected is not None and debug_sources is not None:
             _LOGGER.debug(
                 "Light %s color mode=%s position=%s mixer=[%s] selected=%s",
                 entity_id,
@@ -1535,7 +1972,7 @@ class AmbilightSyncManager:
         entity_id: str,
         payload: Any,
         settings: dict[str, Any],
-        samples_cache: dict[float, dict[str, WeightedSamples]],
+        samples_cache: dict[float, ZoneSamples],
         spatial_cache: dict[str, WeightedSamples] | None = None,
     ) -> float | None:
         """Return weighted Rec.709 luminance from raw Ambilight samples.
@@ -1546,14 +1983,6 @@ class AmbilightSyncManager:
         """
         config = self.light_configs.get(entity_id)
         if not config:
-            return None
-
-        corner = float(settings.get(CONF_CORNER_INFLUENCE, 0.0))
-        samples_by_zone = samples_cache.get(corner)
-        if samples_by_zone is None:
-            samples_by_zone = extract_zone_samples(payload, corner)
-            samples_cache[corner] = samples_by_zone
-        if not samples_by_zone:
             return None
 
         if str(config.get(CONF_POSITION_MODE, "manual")) == POSITION_MODE_SPATIAL:
@@ -1567,7 +1996,11 @@ class AmbilightSyncManager:
             total_weight = sum(max(0.0, float(weight)) for _, weight in spatial)
             return weighted_luma / total_weight if total_weight > 0 else None
 
-        fallback = samples_by_zone.get(ZONE_ALL)
+        zones = self._zone_samples(payload, settings, samples_cache)
+        samples_by_zone = zones.samples
+        if not samples_by_zone:
+            return None
+
         weighted_luma = 0.0
         total_weight = 0.0
         for source in self._mapping_sources(config):
@@ -1575,17 +2008,17 @@ class AmbilightSyncManager:
             source_weight = max(0.0, float(source.get("weight", 0.0)))
             if source_weight <= 0:
                 continue
-            samples = samples_by_zone.get(zone, fallback)
-            if not samples:
-                continue
-            sample_total = sum(max(0.0, float(weight)) for _, weight in samples)
-            if sample_total <= 0:
-                continue
-            zone_luma = sum(
-                rec709_luminance_percent(rgb) * max(0.0, float(weight))
-                for rgb, weight in samples
-            ) / sample_total
-            weighted_luma += zone_luma * source_weight
+            sample_zone = zone if zone in samples_by_zone else ZONE_ALL
+            if sample_zone not in zones.luminance:
+                samples = samples_by_zone.get(sample_zone, [])
+                sample_total = sum(max(0.0, float(weight)) for _, weight in samples)
+                if sample_total <= 0:
+                    continue
+                zones.luminance[sample_zone] = sum(
+                    rec709_luminance_percent(rgb) * max(0.0, float(weight))
+                    for rgb, weight in samples
+                ) / sample_total
+            weighted_luma += zones.luminance[sample_zone] * source_weight
             total_weight += source_weight
 
         if total_weight <= 0:
@@ -1611,15 +2044,19 @@ class AmbilightSyncManager:
         self._black_state[entity_id] = black
         return black, luminance, effective_threshold
 
-    def _queue_colors(self, payload: Any, now: float | None = None, all_zero: bool | None = None) -> None:
-        self._tv_preview_payload = payload
+    def _queue_colors(self, payload: Any, now: float | None = None, all_zero: bool | None = None,
+                      *, source=None, only=None) -> None:
+        payload = decode_frame(payload)
         now = monotonic() if now is None else now
+        if source is None and payload is not self._tv_preview_payload:
+            self._tv_preview_payload = payload
+            self._tv_preview = None
+            self._frame_received_at = now
         self._expire_external(now)
         lab_config = self._lab.config
         monitor = lab_config["dynamics_enabled"] or any(i["enabled"] for i in self._effects.imports)
-        if self._lab.enabled or monitor:
-            perimeter = extract_tv_preview(payload) or {}
-            raw_samples = tuple(tuple(rgb) for side in perimeter.values() for rgb in side)
+        if (source != "debug" or self._diagnostic) and (self._lab.enabled or monitor):
+            raw_samples = payload.pixels
             samples = raw_samples if len(raw_samples)<=400 else tuple(raw_samples[i*len(raw_samples)//400] for i in range(400))
             source = lab_config["pause_entity"]
             media = self.hass.states.get(source) if source else None
@@ -1627,12 +2064,13 @@ class AmbilightSyncManager:
             if source.startswith("media_player.") and media_state == "on":
                 media_state = "unknown"
             self._lab.observe(samples, now, media_state)
-            if monitor:self._scene.observe(samples, now, tuple(map(len,perimeter.values())))
+            if monitor:self._scene.observe(samples, now, payload.counts)
         if self._effects.imports:self._effects.begin(now, self.hass.states.get)
         # Once every black flow has completed, no timer, pending command or
         # renderer tail may be skipped. A nonzero frame always takes the full path.
         active = [e for e in self._all_lights() if not self._output_blocked(e)]
-        if (active and not self.rendering_config.get("phosphor") and not self._handoff
+        phosphor = self.rendering_config.get("options", {}).get("phosphor_enabled", self.rendering_config.get("phosphor"))
+        if (active and not phosphor and not self._handoff
                 and not self._fade_tasks and not self._pending
                 and all(e in self._black_faded and self._light_available.get(e) is True
                         and (state := self.hass.states.get(e)) is not None
@@ -1640,20 +2078,30 @@ class AmbilightSyncManager:
                 and (payload_is_all_zero(payload) if all_zero is None else all_zero)):
             self._black_processing_skipped += 1
             return
-        samples_cache: dict[float, dict[str, WeightedSamples]] = {}
+        samples_cache: dict[float, ZoneSamples] = {}
         # Color and black detection must use the same samples for this frame.
         # Keeping the cache local also handles profile/topology changes naturally.
         spatial_cache: dict[str, WeightedSamples] = {}
         now = monotonic() if now is None else now
-        ambient = self._render_ambient(payload, now)
+        ambient = self._render_ambient(payload, now, source)
 
         for entity_id in self._all_lights():
+            if only is not None and entity_id != only:
+                continue
+            if only is None and self._debug_output is not None and entity_id == self._debug_output[1]:
+                continue
             if self._output_blocked(entity_id):
                 continue
             state = self.hass.states.get(entity_id)
             available = state is not None and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
             was_available = self._light_available.get(entity_id)
             self._light_available[entity_id] = available
+            if was_available is True and not available:
+                self._cancel_black_flow(entity_id, reason="light unavailable")
+                self._black_state.pop(entity_id, None)
+                self._last_nonblack_rgb.pop(entity_id, None)
+            if available and was_available is False:
+                self._light_last_errors.pop(entity_id, None)
             if not available or was_available is False:
                 self._command_epoch[entity_id] += 1
                 self._last_queued.pop(entity_id, None)
@@ -1661,14 +2109,17 @@ class AmbilightSyncManager:
                 self._last_normal_queued_at.pop(entity_id, None)
                 self._pending.pop(entity_id, None)
             if not available:
+                if entity_id not in self._touched_lights:
+                    self._snapshot.pop(entity_id, None)
                 self._scene.forget(entity_id)
                 self._response.forget(entity_id)
                 self._effects.forget(entity_id)
                 self._lab.forget(entity_id)
                 self._extension_holds.discard(entity_id)
                 if monitor or self._lab.enabled:self._smoothed.pop(entity_id,None)
-                if self._ambient_renderer is not None:
-                    self._ambient_renderer.forget(entity_id)
+                renderer = self._debug_renderer if source == "debug" and only is not None else self._ambient_renderer
+                if renderer is not None:
+                    renderer.forget(entity_id)
                 self._light_last_errors[entity_id] = "Light entity is unavailable"
                 continue
             settings = self._settings_for_light(entity_id)
@@ -1678,6 +2129,16 @@ class AmbilightSyncManager:
             if selected is None:
                 continue
             target = ambient.colors[entity_id] if ambient is not None else selected
+            trace = None
+            if self._diagnostic:
+                spatial_rgb = (
+                    ambient.spatial[entity_id] if ambient is not None else
+                    self._selected_color(entity_id, payload, {**settings, CONF_COLOR_MODE: "average"},
+                                         samples_cache, spatial_cache)
+                )
+                trace = {"spatial_rgb": spatial_rgb, "input_rgb": list(target)}
+                if ambient is not None:
+                    trace.update(source_rgb=list(selected), primary_rgb=list(ambient.primary[entity_id]))
 
             handoff = entity_id in self._handoff
             soft_handoff = self._handoff_until.get(entity_id, 0) > now
@@ -1703,16 +2164,20 @@ class AmbilightSyncManager:
                 entity_id, input_luminance, float(settings[CONF_BLACK_THRESHOLD])
             )
             if black:
+                self._color_handoff.pop(entity_id, None)
                 self._extension_holds.discard(entity_id)
                 self._scene.forget(entity_id)
                 self._response.forget(entity_id)
                 self._effects.forget(entity_id)
                 self._lab.forget(entity_id)
-                if self._ambient_renderer is not None:
-                    self._ambient_renderer.forget(entity_id)
+                renderer = self._debug_renderer if source == "debug" and only is not None else self._ambient_renderer
+                if renderer is not None:
+                    renderer.forget(entity_id)
                 self._handle_black_frame(
                     entity_id, settings, selected, input_luminance, black_limit, now
                 )
+                if trace is not None:
+                    self._previews[entity_id].update(trace)
                 continue
 
             returning_from_black = (
@@ -1743,7 +2208,7 @@ class AmbilightSyncManager:
 
             policy = {"plans": [], "rate": None, "transition": None, "hold": False}
             if self._effects.imports:
-                source_brightness = output_brightness(target, float(settings[CONF_INTENSITY]), float(settings[CONF_BRIGHTNESS]), float(settings[CONF_MINIMUM_BRIGHTNESS]))
+                source_brightness = output_brightness(target, float(settings[CONF_INTENSITY]), float(settings[CONF_BRIGHTNESS]), float(settings[CONF_MINIMUM_BRIGHTNESS]), settings["brightness_model"])
                 original_rgb, original_level = snapshot_light(self._snapshot.get(entity_id))
                 point = self.rendering_config.get("room",{}).get("lights",{}).get(entity_id,{})
                 tv_point = self.rendering_config.get("room",{}).get("tv",{})
@@ -1764,6 +2229,8 @@ class AmbilightSyncManager:
                     self._extension_holds.discard(entity_id)
                     self._handoff.add(entity_id)
                     handoff = True
+                if policy["rate"] is not None or (policy["transition"] is not None and not priority_frame):
+                    settings = dict(settings)
                 if policy["rate"] is not None:
                     settings[CONF_UPDATE_RATE] = min(float(settings[CONF_UPDATE_RATE]), policy["rate"])
                 if policy["transition"] is not None and not priority_frame:
@@ -1808,14 +2275,16 @@ class AmbilightSyncManager:
             if max(smoothed) == 0 and input_luminance > 0:
                 neutral_rgb = (255, 255, 255)
             rgb = adjust_saturation(neutral_rgb, float(settings[CONF_SATURATION]))
+            corrected_rgb = rgb
 
-            # Rec.709 luma controls light output; Minimum brightness is applied
+            # Output luma controls light output; Minimum brightness is applied
             # afterwards and therefore never changes black classification.
-            output_luminance = rec709_luminance_percent(smoothed)
+            brightness_model = settings["brightness_model"]
+            output_luminance = output_luminance_percent(smoothed, brightness_model)
             brightness_pct = float(settings[CONF_BRIGHTNESS])
             raw_brightness = round(255.0 * (output_luminance / 100.0) * (brightness_pct / 100.0) * float(settings[CONF_INTENSITY]) / 100.0)
             floor_percent = min(float(settings[CONF_MINIMUM_BRIGHTNESS]), brightness_pct)
-            brightness = output_brightness(smoothed, float(settings[CONF_INTENSITY]), brightness_pct, floor_percent)
+            brightness = output_brightness(smoothed, float(settings[CONF_INTENSITY]), brightness_pct, floor_percent, brightness_model)
             reasons = []
             calibration_enabled = lab_config["calibration_enabled"]
             auto_selected = self._response.selected(entity_id)
@@ -1831,6 +2300,15 @@ class AmbilightSyncManager:
             if policy["plans"]:
                 rgb, brightness, custom_reasons = self._effects.decorate(policy, rgb, brightness)
                 reasons.extend(custom_reasons)
+            if ramp := self._color_handoff.get(entity_id):
+                started, level, original_rgb = ramp
+                progress = max(0.0, min(1.0, (now-started)/.4))
+                if brightness > 0 and progress < 1:
+                    brightness = max(1, round(level+(brightness-level)*progress))
+                    if original_rgb is not None:
+                        rgb = tuple(round(a+(b-a)*progress) for a, b in zip(original_rgb, rgb, strict=True))
+                else:
+                    self._color_handoff.pop(entity_id, None)
             adaptive_transition = False
             if auto_selected:
                 adaptive_transition = not handoff and capabilities["brightness"] and capabilities["transition"]
@@ -1864,6 +2342,8 @@ class AmbilightSyncManager:
                     "position_3d": dict(self.rendering_config["room"]["lights"][entity_id]),
                     "spatial_map": [],
                 })
+            if trace is not None:
+                self._previews[entity_id].update(trace, corrected_rgb=corrected_rgb)
 
             _LOGGER.debug(
                 "Light %s luminance=%.2f%% output_luma=%.2f%% black_threshold=%.2f%% "
@@ -1882,7 +2362,8 @@ class AmbilightSyncManager:
             threshold = float(settings[CONF_THRESHOLD])
             if brightness == 0 and previous is not None and not previous.on:
                 continue  # a full blend to an originally-off light needs one OFF
-            if not handoff and not priority_frame and previous is not None and previous.on:
+            if (not handoff and not priority_frame and previous is not None
+                    and previous.on and previous.rgb is not None):
                 if (
                     color_distance(previous.rgb, rgb) < threshold
                     and abs(previous.brightness - brightness) < max(2.0, threshold / 2.0)
@@ -1967,6 +2448,8 @@ class AmbilightSyncManager:
         self._start_black_fade(entity_id, settings)
 
     def _start_black_fade(self, entity_id: str, settings: dict[str, Any]) -> None:
+        if self._diagnostic:
+            return
         if entity_id in self._fade_tasks or entity_id in self._black_faded:
             return
         task = self.entry.async_create_background_task(
@@ -2082,19 +2565,11 @@ class AmbilightSyncManager:
             off_delay = max(0.0, float(settings.get(CONF_OFF_DELAY, 0.0)))
             rgb, _start_brightness = self._fade_start_state(entity_id)
 
-            # Preserve the last visible color during the brightness transition.
-            # In the normal path this is always known because black follows an
-            # active Ambilight frame. If sync starts while the TV is already
-            # black, there may be no color to preserve; in that rare case we can
-            # only wait out the requested fade period and then switch off when
-            # Minimum brightness is zero.
-            if rgb is None:
+            # A dimmer already on can reach the floor without a color command.
+            state = self.hass.states.get(entity_id)
+            can_dim = state is not None and state.state == STATE_ON and light_capabilities(state)["brightness"]
+            if rgb is None and not can_dim:
                 if floor_percent > 0:
-                    _LOGGER.debug(
-                        "Light %s cannot hold minimum %.1f%% because no previous RGB is known",
-                        entity_id,
-                        floor_percent,
-                    )
                     self._black_faded.add(entity_id)
                     return
                 if duration > 0:
@@ -2129,7 +2604,7 @@ class AmbilightSyncManager:
             )
             self._previews[entity_id] = {
                 **self._previews.get(entity_id, {}),
-                "output_rgb": list(rgb),
+                "output_rgb": list(rgb or (0, 0, 0)),
                 "brightness": target_brightness,
                 "state": "fading",
             }
@@ -2157,7 +2632,7 @@ class AmbilightSyncManager:
             if floor_percent > 0:
                 self._previews[entity_id] = {
                     **self._previews.get(entity_id, {}),
-                    "output_rgb": list(rgb),
+                    "output_rgb": list(rgb or (0, 0, 0)),
                     "brightness": target_brightness,
                     "state": "floor",
                 }
@@ -2171,7 +2646,7 @@ class AmbilightSyncManager:
                 if off_delay > 0:
                     self._previews[entity_id] = {
                         **self._previews.get(entity_id, {}),
-                        "output_rgb": list(rgb),
+                        "output_rgb": list(rgb or (0, 0, 0)),
                         "brightness": target_brightness,
                         "state": "waiting_off",
                     }
@@ -2209,7 +2684,10 @@ class AmbilightSyncManager:
         now = monotonic()
         if entity_id in self._pending:
             self._replaced_frames[entity_id] += 1
-        self._pending[entity_id] = command
+        # A fade's OFF can intentionally wait for seconds. Exclude fade commands
+        # and replays of a cached frame from frame latency statistics.
+        received_at = queued_at if queued_at == self._frame_received_at else None
+        self._pending[entity_id] = QueuedLightCommand(command, now, received_at)
         self._last_queued[entity_id] = command
         self._record_timestamp(self._queued_times[entity_id], now)
         if normal:
@@ -2221,17 +2699,17 @@ class AmbilightSyncManager:
         while self._running:
             await event.wait()
             event.clear()
-            command = self._pending.pop(entity_id, None)
-            if command is None:
+            queued = self._pending.pop(entity_id, None)
+            if queued is None:
                 continue
+            command = queued.command
             epoch = self._command_epoch[entity_id]
 
-            started = monotonic()
             try:
                 state = self.hass.states.get(entity_id)
                 if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
                     raise RuntimeError("Light entity is unavailable")
-                if not await self._send_sync_command(entity_id, command, epoch):
+                if (timing := await self._send_sync_command(entity_id, command, epoch)) is None:
                     continue
                 if epoch != self._command_epoch[entity_id]:
                     continue
@@ -2239,19 +2717,27 @@ class AmbilightSyncManager:
                 state = self.hass.states.get(entity_id)
                 if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
                     raise RuntimeError("Light entity became unavailable")
-                finished = monotonic()
-                latency_ms = (finished - started) * 1000.0
+                started, finished = timing
                 self._last_successful[entity_id] = command
-                self._last_latency_ms[entity_id] = latency_ms
                 self._record_timestamp(self._successful_times[entity_id], finished)
-                self._record_latency(self._latency_samples[entity_id], latency_ms)
+                if queued.received_at is not None:
+                    latency_ms = (finished - queued.received_at) * 1000.0
+                    self._last_latency_ms[entity_id] = latency_ms
+                    self._record_latency(self._latency_samples[entity_id], latency_ms)
+                    self._last_timing[entity_id] = {
+                        "last_frame_processing_ms": round((queued.queued_at - queued.received_at) * 1000, 1),
+                        "last_queue_wait_ms": round((started - queued.queued_at) * 1000, 1),
+                        "last_service_ms": round((finished - started) * 1000, 1),
+                    }
                 self._light_last_errors.pop(entity_id, None)
                 if result_event := self._light_result_events.get(entity_id):
                     result_event.set()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # Keep one bad light from killing sync.
-                self._light_last_errors[entity_id] = str(exc)
+                if epoch != self._command_epoch.get(entity_id):
+                    continue
+                self._light_last_errors[entity_id] = str(exc) or type(exc).__name__
                 self._light_error_count[entity_id] += 1
                 # If this was still the latest desired command, clear it so an
                 # unchanged future frame can retry instead of being suppressed.

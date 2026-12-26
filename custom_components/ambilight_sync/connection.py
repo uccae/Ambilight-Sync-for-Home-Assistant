@@ -74,7 +74,7 @@ class _Search(asyncio.DatagramProtocol):
             self.candidates[host] = Candidate(host, {})
 
 
-async def discovery_candidates(hass) -> list[Candidate]:
+async def discovery_candidates(hass, expected: dict[str, str], previous_host: str) -> list[Candidate]:
     candidates: dict[str, Candidate] = {}
     # Reuse HA's existing SSDP cache if it is loaded; do not start its scanner.
     if "ssdp" in getattr(hass, "data", {}):
@@ -100,7 +100,15 @@ async def discovery_candidates(hass) -> list[Candidate]:
     finally:
         if transport is not None:
             transport.close()
-    return list(candidates.values())[:_MAX_CANDIDATES]
+    eligible = [
+        candidate for candidate in candidates.values()
+        if candidate.host != previous_host
+        and (not candidate.identity or same_device(expected, candidate.identity))
+    ]
+    # Verifiable cached devices should reach the probe budget before anonymous
+    # multicast responses. Keep their original order within each group.
+    eligible.sort(key=lambda candidate: not candidate.identity)
+    return eligible[:_MAX_CANDIDATES]
 
 
 async def close_client(tv) -> None:
@@ -185,11 +193,7 @@ async def recover_connection(hass, options: dict, unique_id: str | None, source:
     result = await probe_candidate(Candidate(options["host"], {}), options, expected, source)
     if result is not None:
         return result
-    for candidate in await discovery_candidates(hass):
-        if candidate.host == options["host"]:
-            continue
-        if candidate.identity and not same_device(expected, candidate.identity):
-            continue
+    for candidate in await discovery_candidates(hass, expected, options["host"]):
         result = await probe_candidate(candidate, options, expected, source)
         if result is not None:
             return result

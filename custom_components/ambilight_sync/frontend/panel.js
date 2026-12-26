@@ -5,7 +5,23 @@ const TEXT = {
     frontView:"Спереди · X / Y", topView:"Сверху · X / Z", roomObject:"Выбранный объект", roomX:"X · влево / вправо, m", roomY:"Y · высота от пола, m", roomZ:"Z · глубина, m",
     roomYaw:"Поворот TV, °", roomDimensions:"Размер экрана", roomWidth:"Ширина экрана, m", roomHeight:"Высота экрана, m",
     behavior:"Характер света", natural:"Natural · нейтральный", matte:"Matte · рассеянный", reflective:"Reflective · локальные акценты", atmospheric:"Atmospheric · Matte + Phosphor",
-    phosphor:"Phosphor · слабое послесвечение",
+    phosphor:"Phosphor · послесвечение",
+    propagation:"Распространение света", propagationEdited:"Изменено", propagationReset:"Сбросить распространение",
+    ambient_direct:"Прямой свет", ambientDirectHint:"Берёт цвет ближайшей области экрана без рассеивания, затухания и отклика материала.",
+    ambient_diffusion:"Рассеивание", diffusionHint:"Доля цвета со всего периметра экрана.",
+    ambient_locality:"Локальность цвета", localityHint:"Чем выше значение, тем уже область вокруг пространственной позиции лампы.",
+    ambient_distance:"Затухание по расстоянию", distanceHint:"0% сохраняет яркость на любом расстоянии, 100% использует исходное затухание.",
+    ambient_material:"Цветовой отклик материала", materialHint:"Коррекция контраста и насыщенности по характеру света.",
+    ambient_color_mode:"Выбор цвета Ambient", ambientColorHint:"Average смешивает цвета. Perceptual выделяет заметные цвета, Dominant усиливает наиболее представленную цветовую группу.",
+    ambient_black_mode:"Определение чёрного", diffused:"Рассеянное", local:"Локальное",
+    blackModeHint:"Локальное определение исключает глобальное подмешивание и отклик материала.",
+    brightness_model:"Модель яркости", balanced:"Сбалансированная", peak:"По пиковому каналу",
+    brightnessModelHint:"Rec.709, среднее Rec.709 и пика либо максимальный канал. На определение чёрного не влияет.",
+    phosphor_strength:"Интенсивность послесвечения", phosphor_decay_ms:"Время затухания", phosphorReset:"Сбросить Phosphor",
+    testTitle:"Тест цветопередачи", testPreview:"Предпросмотр", testPlay:"На лампе · 10 с", testStop:"Завершить тест",
+    testHint:"Предпросмотр использует черновик. На лампе тест запускается с сохранённым активным пресетом при включённой синхронизации.",
+    testRunning:"Тест запущен. Синхронизация вернётся к телевизору автоматически.", testCompare:"Сравнить Processed и Measured",
+    testPatterns:["Белый","Серый","Чёрный","Красный","Зелёный","Синий","Жёлтый","Голубой","Пурпурный","Красная и синяя половины","Яркий объект на чёрном","Разноцветные стороны","Градиент яркости"],
     roomWaiting:"Для предпросмотра нужен хотя бы один полученный кадр TV.", roomPreviewError:"Предпросмотр недоступен",
     roomClassic:"Classic использует прежние Manual/Spatial настройки. Переключение на Ambient открывает общую комнату в трёх измерениях.",
     roomSave:"Характер света хранится в пресете; расположение — общее для всех пресетов. Изменения применяет кнопка «Применить изменения».", roomLights:"Добавьте светильники на вкладке «Светильники», затем разместите их здесь.",
@@ -117,7 +133,7 @@ const TEXT = {
     queuedRate: "queued",
     actualRate: "факт",
     replaced: "заменено",
-    latency: "latency",
+    latency: "кадр → HA",
     errorsCount: "ошибок",
     stuckProcessed: "processed долго отдаёт 0,0,0",
     inherited: "из общих",
@@ -139,7 +155,23 @@ const TEXT = {
     frontView:"Front · X / Y", topView:"Top · X / Z", roomObject:"Selected object", roomX:"X · left / right, m", roomY:"Y · height above floor, m", roomZ:"Z · depth, m",
     roomYaw:"TV rotation, °", roomDimensions:"Screen dimensions", roomWidth:"Screen width, m", roomHeight:"Screen height, m",
     behavior:"Light behavior", natural:"Natural · neutral", matte:"Matte · diffuse", reflective:"Reflective · local accents", atmospheric:"Atmospheric · Matte + Phosphor",
-    phosphor:"Phosphor · subtle afterglow",
+    phosphor:"Phosphor · afterglow",
+    propagation:"Light propagation", propagationEdited:"Modified", propagationReset:"Reset propagation",
+    ambient_direct:"Direct light", ambientDirectHint:"Uses the nearest screen area with no diffusion, distance attenuation, or material response.",
+    ambient_diffusion:"Diffusion", diffusionHint:"The share of color drawn uniformly from the entire screen perimeter.",
+    ambient_locality:"Color locality", localityHint:"Higher values narrow the region around the light's position.",
+    ambient_distance:"Distance attenuation", distanceHint:"0% keeps brightness independent of distance; 100% uses the original falloff.",
+    ambient_material:"Material response", materialHint:"Applies the selected light behavior's contrast and saturation response.",
+    ambient_color_mode:"Ambient color selection", ambientColorHint:"Average mixes colors. Perceptual favors visually prominent samples, and Dominant emphasizes the best-supported hue group.",
+    ambient_black_mode:"Black detection", diffused:"Diffused", local:"Local",
+    blackModeHint:"Local detection excludes global diffusion and material response.",
+    brightness_model:"Brightness model", balanced:"Balanced", peak:"Peak channel",
+    brightnessModelHint:"Use Rec.709, a blend of Rec.709 and peak, or the strongest channel. Black detection is independent.",
+    phosphor_strength:"Afterglow intensity", phosphor_decay_ms:"Decay time", phosphorReset:"Reset Phosphor",
+    testTitle:"Color test", testPreview:"Preview", testPlay:"Play on light · 10 s", testStop:"Stop test",
+    testHint:"Preview uses the draft. Playing on a light uses the saved active preset and requires running sync.",
+    testRunning:"Test running. Sync will return to the TV automatically.", testCompare:"Compare Processed and Measured",
+    testPatterns:["White","Gray","Black","Red","Green","Blue","Yellow","Cyan","Magenta","Red and blue halves","Bright object on black","Multicolor sides","Brightness gradient"],
     roomWaiting:"Preview requires at least one received TV frame.", roomPreviewError:"Preview unavailable",
     roomClassic:"Classic keeps the existing Manual/Spatial mappings. Ambient opens one shared room with three dimensions.",
     roomSave:"Light behavior belongs to a preset; placement is shared by all presets. Use Apply changes.", roomLights:"Add entities on the Lights tab, then place them here.",
@@ -251,7 +283,7 @@ const TEXT = {
     queuedRate: "queued",
     actualRate: "actual",
     replaced: "replaced",
-    latency: "latency",
+    latency: "frame → HA",
     errorsCount: "errors",
     stuckProcessed: "processed has been all 0,0,0 for a long time",
     inherited: "global",
@@ -272,6 +304,8 @@ const TEXT = {
 const ZONES = ["left", "right", "top", "bottom", "all", "left_corners", "right_corners", "top_corners", "bottom_corners"];
 const OVERRIDES = ["color_mode", "update_rate", "transition", "smoothing", "brightness", "minimum_brightness", "saturation", "threshold", "black_threshold", "black_hold_ms", "fade_to_black", "off_delay", "scene_cut_threshold", "scene_cut_transition", "corner_influence"];
 const RANGE_META = {
+  ambient_diffusion:[0,100,1,"percent"], ambient_locality:[0,100,1,"percent"], ambient_distance:[0,100,1,"percent"],
+  phosphor_strength:[0,25,1,"percent"], phosphor_decay_ms:[80,600,10,"ms"],
   external_timeout: [5, 3600, 5, "sec"], external_transition: [.1, 10, .1, "sec"],
   inactivity_timeout: [1, 86400, 1, "sec"], inactive_poll_rate: [0.25, 30, 0.25, "hz"], restore_transition: [0, 5, 0.1, "sec"],
   intensity: [50, 400, 1, "percent"], neutral_strength: [0, 100, 5, "percent"], neutral_noise_floor: [0, 8, 0.25, ""],
@@ -279,6 +313,9 @@ const RANGE_META = {
   brightness: [10, 100, 5, "percent"], minimum_brightness: [0, 100, 1, "percent"], saturation: [0, 150, 5, "percent"],
   threshold: [0, 100, 1, ""], black_threshold: [0, 20, 0.5, "percent"], black_hold_ms: [0, 1000, 50, "ms"], fade_to_black: [0, 10, 0.1, "sec"], off_delay: [0, 10, 0.1, "sec"], scene_cut_threshold: [0, 100, 1, "percent"], scene_cut_transition: [0, 2, 0.05, "sec"], corner_influence: [0, 100, 5, "percent"],
 };
+const PROPAGATION_KEYS = ["ambient_direct","ambient_diffusion","ambient_locality","ambient_distance","ambient_material"];
+const AMBIENT_OVERRIDES = [...PROPAGATION_KEYS.slice(1), "ambient_color_mode"];
+const TEST_PATTERNS = ["white","gray","black","red","green","blue","yellow","cyan","magenta","split","spot","sides","gradient"];
 
 const esc = (value) => String(value ?? "").replace(/[&<>'"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"}[c]));
 const clone = (value) => JSON.parse(JSON.stringify(value));
@@ -290,9 +327,9 @@ const ROOM_TOOL_ICONS = {
 };
 const GLOBAL_RANGES = Object.keys(RANGE_META);
 OVERRIDES.push("intensity");
-const NEW_DEFAULTS = {external_timeout:60, external_transition:2,intensity: 100, neutral_strength: 100, neutral_noise_floor: 3, inactivity_timeout: 60, inactive_poll_rate: 1, restore_transition: 1.5};
+const NEW_DEFAULTS = {external_timeout:60, external_transition:2,intensity: 100, neutral_strength: 100, neutral_noise_floor: 3, inactivity_timeout: 60, inactive_poll_rate: 1, restore_transition: 1.5, brightness_model:"perceptual"};
 
-const PANEL_VERSION = "0.6.0";
+const PANEL_VERSION = "0.6.1";
 const SAVE_NOTICE_MS = 1400;
 const SAVE_EXIT_MS = 200;
 const LAB_DEFAULTS = {dynamics_enabled:false,dynamics_settings:{},dynamics_light_settings:{},auto_enabled:false,auto_settings:{},auto_lights:[],auto_light_settings:{},calibration_enabled:false,calibration_settings:{},calibration_light_settings:{},imports:[],pause_enabled:false,pause_entity:"",pause_delay:2,pause_saturation:30,pause_brightness:40,pause_transition:3,static_enabled:false,static_timeout:30,static_tolerance:2,static_mix:50,static_transition:3,echo_enabled:false,echo_seconds:5,echo_strength:35,echo_lights:[]};
@@ -368,7 +405,7 @@ class AmbilightSyncPanel extends HTMLElement {
     this._identifyLeaseTimer = null;
     this._identifyTarget = null;
     this._roomClickOnNode = false;
-    this._visibilityChanged=()=>{if(document.hidden)this._clearRoomSelection();};
+    this._visibilityChanged=()=>{if(document.hidden){this._clearRoomSelection();this._stopColorTest();}};
     this._dismissRoomSelection=event=>{
       if(!this._roomNode || this._roomDrag)return;
       const target=event.composedPath()[0];
@@ -413,6 +450,7 @@ class AmbilightSyncPanel extends HTMLElement {
     if (!this._tvPreviewTimer) this._tvPreviewTimer = window.setInterval(() => this._refreshTVPreview(), 500);
   }
   disconnectedCallback() {
+    this._stopColorTest();
     document.removeEventListener("visibilitychange",this._visibilityChanged);
     document.removeEventListener("pointerdown",this._dismissMenus);
     document.removeEventListener("keydown",this._menuEscape);
@@ -481,7 +519,10 @@ class AmbilightSyncPanel extends HTMLElement {
     return id;
   }
 
-  _globalValue(key) { return this.currentPreset?.global?.[key] ?? NEW_DEFAULTS[key]; }
+  _globalValue(key) {
+    if(AMBIENT_OVERRIDES.includes(key))return this._ambientValues()[key];
+    return this.currentPreset?.global?.[key] ?? NEW_DEFAULTS[key];
+  }
 
   _rendering() {
     const preset = this.currentPreset;
@@ -491,7 +532,7 @@ class AmbilightSyncPanel extends HTMLElement {
     const tvDefaults = {x:0,y:1.2,z:0,yaw:0,width:1.4,height:.8};
     const r = preset.rendering = {version:1, mode:raw.mode === "ambient" ? "ambient" : "classic",
       behavior:["natural","matte","reflective","atmospheric"].includes(raw.behavior) ? raw.behavior : "natural",
-      phosphor:raw.phosphor === true, room:{tv:{...tvDefaults,...(raw.room?.tv || {})},lights:{}}};
+      phosphor:raw.phosphor === true, options:{...(raw.options || {})}, room:{tv:{...tvDefaults,...(raw.room?.tv || {})},lights:{}}};
     if(shared) r.room.tv=shared.tv;
     const ids = Object.keys(preset.lights || {}).sort().slice(0,64);
     ids.forEach((id,index) => {
@@ -504,6 +545,57 @@ class AmbilightSyncPanel extends HTMLElement {
     return r;
   }
 
+  _ambientValues(r = this.currentPreset.rendering) {
+    return {
+      ambient_direct:false, ambient_diffusion:{natural:8,matte:55,reflective:0,atmospheric:55}[r.behavior],
+      ambient_locality:50, ambient_distance:100, ambient_material:true,
+      ambient_color_mode:"average", ambient_black_mode:"diffused",
+      phosphor_enabled:r.phosphor || r.behavior==="atmospheric",
+      phosphor_strength:12, phosphor_decay_ms:250,
+      ...r.options,
+    };
+  }
+
+  _settingChoices(key) {
+    const t=this.t;
+    if(key==="brightness_model") return {perceptual:"Perceptual · Rec.709",balanced:t.balanced,peak:t.peak};
+    if(key==="ambient_black_mode") return {diffused:t.diffused,local:t.local};
+    if(key==="ambient_material") return {"true":this._label("Включён","On"),"false":this._label("Выключен","Off")};
+    return {average:t.average,perceptual:t.perceptual,dominant:t.dominant};
+  }
+
+  _optionMarkup(key, value) {
+    return Object.entries(this._settingChoices(key)).map(([id,label])=>
+      `<option value="${id}" ${String(value)===id?"selected":""}>${esc(label)}</option>`).join("");
+  }
+
+  _ambientSettingsMarkup(r) {
+    const t=this.t, v=this._ambientValues(r);
+    const check=(id,key)=>`<label class="check-row"><input type="checkbox" id="${id}" data-ambient-option="${key}" ${v[key]?"checked":""}><span>${esc(t[key] || t.phosphor)}</span></label>`;
+    const select=(key,hint="")=>`<div class="control"><div class="control-heading"><label for="${key}" class="control-title">${esc(t[key])}</label>${hint?this._info(`${key}_help`,esc(hint)):""}</div><select id="${key}" data-ambient-option="${key}">${this._optionMarkup(key,v[key])}</select></div>`;
+    return `
+      <details class="disclosure ambient-options">
+        <summary>${esc(t.propagation)}<span id="ambient-modified" hidden> · ${esc(t.propagationEdited)}</span></summary>
+        ${check("ambient_direct","ambient_direct")}<p class="help">${esc(t.ambientDirectHint)}</p>
+        <fieldset id="ambient-propagation-fields" class="ambient-fields" ${v.ambient_direct?"disabled":""}>
+          ${this._range("ambient_diffusion",t.ambient_diffusion,v.ambient_diffusion,t.diffusionHint)}
+          ${this._range("ambient_locality",t.ambient_locality,v.ambient_locality,t.localityHint)}
+          ${this._range("ambient_distance",t.ambient_distance,v.ambient_distance,t.distanceHint)}
+          ${select("ambient_material",t.materialHint)}
+        </fieldset>
+        <button id="ambient-reset" type="button" class="secondary">${esc(t.propagationReset)}</button>
+      </details>
+      <div class="ambient-fields">${select("ambient_color_mode",t.ambientColorHint)}${select("ambient_black_mode",t.blackModeHint)}</div>
+      <details class="disclosure ambient-options">
+        <summary>${esc(t.phosphor)}</summary>${check("ambient-phosphor","phosphor_enabled")}
+        <fieldset id="phosphor-fields" class="ambient-fields" ${v.phosphor_enabled?"":"disabled"}>
+          ${this._range("phosphor_strength",t.phosphor_strength,v.phosphor_strength)}
+          ${this._range("phosphor_decay_ms",t.phosphor_decay_ms,v.phosphor_decay_ms)}
+        </fieldset>
+        <button id="phosphor-reset" type="button" class="secondary">${esc(t.phosphorReset)}</button>
+      </details>`;
+  }
+
   _roomMarkup() {
     const t=this.t, r=this._rendering(), active=r.mode === "ambient";
     const count=Object.keys(this.currentPreset.lights || {}).length;
@@ -514,8 +606,8 @@ class AmbilightSyncPanel extends HTMLElement {
       ${select("rendering-mode",t.renderingMode,option("classic",t.classicMode,r.mode)+`<option value="ambient" ${active?"selected":""} ${count>64?"disabled":""}>${esc(t.ambientMode)}</option>`)}
       <p class="help">${esc(active?t.roomSave:t.roomClassic)}${count>64?` ${esc(t.roomLimit)}`:""}</p>
       <div id="ambient-room-settings" ${active?"":"hidden"}>
-        <div class="ambient-behavior-row">${select("ambient-behavior",t.behavior,["natural","matte","reflective","atmospheric"].map(v=>option(v,t[v],r.behavior)).join(""))}
-          <div><label class="check-row"><input id="ambient-phosphor" type="checkbox" ${r.phosphor||r.behavior==="atmospheric"?"checked":""} ${r.behavior==="atmospheric"?"disabled":""}><span>${esc(t.phosphor)}</span></label></div></div>
+        ${select("ambient-behavior",t.behavior,["natural","matte","reflective","atmospheric"].map(v=>option(v,t[v],r.behavior)).join(""))}
+        ${this._ambientSettingsMarkup(r)}
         <div class="room-heading"><h3>${esc(t.roomTitle)}</h3></div>
         <p class="help">${esc(t.roomHint)}</p>
         <div class="room-tools"><div><button type="button" id="room-undo" class="secondary" title="Ctrl / ⌘ Z">${ROOM_TOOL_ICONS.undo}<span>${esc(this._label("Отменить","Undo"))}</span></button> <button type="button" id="room-redo" class="secondary" title="Ctrl / ⌘ Shift Z">${ROOM_TOOL_ICONS.redo}<span>${esc(this._label("Повторить","Redo"))}</span></button></div><span id="identify-state" class="help" role="status" hidden></span></div>
@@ -591,6 +683,8 @@ class AmbilightSyncPanel extends HTMLElement {
         for(const c of plan.changes){const p=document.createElement("p");p.textContent=`${c.title}: ${c.before_presets} → ${c.presets} ${this._label("пресетов","presets")} · ${c.lights} ${this._label("ламп","lights")} · ${c.active_preset}`;message.append(p);}
         const lines=[`${this._label("Общая геометрия","Shared geometry")}: ${plan.geometry_lights} ${this._label("ламп","lights")}`,...plan.warnings,...plan.unresolved.map(item=>`${this._label("Нужно назначить","Needs mapping")}: ${item.id}`)];
         if(plan.skipped.length)lines.push(`${this._label("Будут пропущены","Will skip")}: ${plan.skipped.join(", ")}`);
+        if (plan.newly_excluded?.length) lines.push(this._label("Будут исключены из Sync", "Will leave Sync") + ": " + plan.newly_excluded.join(", "));
+        if (plan.newly_included?.length) lines.push(this._label("Вернутся в Sync", "Will rejoin Sync") + ": " + plan.newly_included.join(", "));
         if(plan.geometry_changed)lines.push(`${this._label("Изменится расположение ламп","Light positions changed")}: ${plan.geometry_changed}`);
         if(plan.geometry_removed?.length)lines.push(`${this._label("Из общей геометрии будут удалены","Will remove from shared geometry")}: ${plan.geometry_removed.join(", ")}`);
         if(plan.tv_positions_removed?.length)lines.push(`${this._label("Положения TV будут сброшены","TV positions reset")}: ${plan.tv_positions_removed.join(", ")}`);
@@ -621,7 +715,9 @@ class AmbilightSyncPanel extends HTMLElement {
       try{
         const status=await this._hass.connection.sendMessagePromise({type:"ambilight_sync/set_participating",entry_id:entry,entity_id:input.dataset.participating,participating:value});
         if(entry!==this._entryId || epoch!==this._entryEpoch)return;
-        this._lastStatus=status;this._draft.room_revision=status.room_revision;this._updateStatusDom(status);
+        // Participation updates carry no geometry. Keep the revision of the draft.
+        this._lastStatus = status;
+        this._updateStatusDom(status);
       }catch(err){input.checked=!value;this._requestError=String(err?.message || err);this._updateStatusDom(this._lastStatus);}
       finally{input.disabled=false;}
     }));
@@ -634,7 +730,7 @@ class AmbilightSyncPanel extends HTMLElement {
       const status=root.getElementById("backup-status");
       try{
         const backup=await this._hass.connection.sendMessagePromise({type:"ambilight_sync/export_backup"});
-        const blob=new Blob([JSON.stringify(backup,null,2)],{type:"application/json"}),url=URL.createObjectURL(blob),a=document.createElement("a");
+        const blob=new Blob([JSON.stringify(backup)],{type:"application/json"}),url=URL.createObjectURL(blob),a=document.createElement("a");
         a.href=url;a.download="ambilight-sync-backup.json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
         status.textContent=this._label("Экспортированы сохранённые настройки без данных подключения TV.","Exported saved settings without TV connection credentials.");
       }catch(err){status.textContent=String(err?.message || err);}
@@ -699,6 +795,14 @@ class AmbilightSyncPanel extends HTMLElement {
       try{
         const result=await connection.sendMessagePromise({type:"ambilight_sync/identify",entry_id:entry,entity_id:node,owner,hold:true,renew});
         if(seq!==this._identifySeq || connection!==this._hass?.connection || !this.isConnected)return;
+        if (result.manual) {
+          this._identifyTarget = null;
+          this._setIdentifyMessage(this._label(
+            "Лампа под ручным управлением. Для подсветки верните её в Sync.",
+            "This light is under manual control. Resume Sync to identify it."
+          ));
+          return;
+        }
         if(result.identifying!==node || result.owned===false){this._clearRoomSelection();return;}
         this._identifyLeaseTimer=setTimeout(()=>this._identifyRoomNode(true),5000);
       }catch(err){if(seq===this._identifySeq){this._clearRoomSelection();this._requestError=String(err?.message || err);this._dismissedErrors.delete(this._entryId);this._updateStatusDom(this._lastStatus || {});}}
@@ -734,9 +838,26 @@ class AmbilightSyncPanel extends HTMLElement {
       input.value=String(rounded<minimum || rounded>maximum?inches:rounded);
     });
     root.getElementById("room-tv-controls").hidden=this._roomNode!=="tv";
-    root.getElementById("ambient-phosphor").checked=r.phosphor || r.behavior==="atmospheric";
-    root.getElementById("ambient-phosphor").disabled=r.behavior==="atmospheric";
+    this._syncAmbientFields();
     this._updateRoomHistory();
+  }
+
+  _syncAmbientFields() {
+    const root=this.shadowRoot, r=this.currentPreset.rendering;
+    const values=this._ambientValues(r), defaults=this._ambientValues({...r,options:{}});
+    root.getElementById("ambient-modified").hidden=!PROPAGATION_KEYS.some(key=>values[key]!==defaults[key]);
+    root.getElementById("ambient-propagation-fields").disabled=values.ambient_direct;
+    root.getElementById("phosphor-fields").disabled=!values.phosphor_enabled;
+    for(const key of [...PROPAGATION_KEYS,"ambient_color_mode","ambient_black_mode","phosphor_enabled","phosphor_strength","phosphor_decay_ms"]){
+      const input=root.getElementById(key==="phosphor_enabled"?"ambient-phosphor":key);
+      if(input.type==="checkbox")input.checked=values[key];
+      else { input.value=String(values[key]); this._updateRangeOutput(input); }
+      if(!AMBIENT_OVERRIDES.includes(key))continue;
+      root.querySelectorAll(`[data-override-check="${key}"]:not(:checked)`).forEach(check=>{
+        const override=check.closest(".override-row").querySelector("[data-override-value]");
+        override.value=String(values[key]); this._updateRangeOutput(override);
+      });
+    }
   }
 
   _drawRoom() {
@@ -829,8 +950,27 @@ class AmbilightSyncPanel extends HTMLElement {
     const root=this.shadowRoot, mode=root.getElementById("rendering-mode");if(!mode)return;
     const change=()=>{this._markDirty();this._drawRoom();this._queueRoomPreview();};
     mode.addEventListener("change",()=>{this._readCurrentPresetControls();this._clearRoomSelection();this._cancelRoomPreview();this.currentPreset.rendering.mode=mode.value;this._markDirty();this._render();this._queueRoomPreview();});
-    root.getElementById("ambient-behavior").addEventListener("change",event=>{this.currentPreset.rendering.behavior=event.target.value;this._syncRoomFields();change();});
-    root.getElementById("ambient-phosphor").addEventListener("change",event=>{this.currentPreset.rendering.phosphor=event.target.checked;change();});
+    const update=(key,value)=>{
+      this.currentPreset.rendering.options[key]=value;
+      this._syncAmbientFields();change();
+    };
+    const reset=(keys)=>{
+      keys.forEach(key=>delete this.currentPreset.rendering.options[key]);
+      this._syncAmbientFields();change();
+    };
+    root.getElementById("ambient-behavior").addEventListener("change",event=>{
+      this.currentPreset.rendering.behavior=event.target.value;reset(PROPAGATION_KEYS);
+    });
+    root.querySelectorAll("[data-ambient-option]").forEach(input=>{
+      const key=input.dataset.ambientOption;
+      input.addEventListener("change",()=>update(key,input.type==="checkbox"?input.checked:key==="ambient_material"?input.value==="true":input.value));
+    });
+    for(const key of ["ambient_diffusion","ambient_locality","ambient_distance","phosphor_strength","phosphor_decay_ms"]){
+      const input=root.getElementById(key);
+      input.addEventListener("input",()=>update(key,Number(input.value)));
+    }
+    root.getElementById("ambient-reset").addEventListener("click",()=>reset(PROPAGATION_KEYS));
+    root.getElementById("phosphor-reset").addEventListener("click",()=>reset(["phosphor_enabled","phosphor_strength","phosphor_decay_ms"]));
     root.getElementById("room-node").addEventListener("change",event=>this._selectRoomNode(event.target.value));
     root.getElementById("room-undo").addEventListener("click",()=>this._roomUndo());
     root.getElementById("room-redo").addEventListener("click",()=>this._roomUndo(true));
@@ -954,7 +1094,8 @@ class AmbilightSyncPanel extends HTMLElement {
     const source = `<div class="control"><div class="control-heading"><label for="source" class="control-title">${esc(t.source)}</label>${this._info("source_help", esc(g.source === "measured" ? t.measuredDesc : t.processedDesc))}</div><select id="source"><option value="processed" ${g.source !== "measured" ? "selected" : ""}>${esc(t.processed)}</option><option value="measured" ${g.source === "measured" ? "selected" : ""}>${esc(t.measured)}</option></select></div>`;
     const mode = g.color_mode || "average";
     const algorithm = `<div class="control"><div class="control-heading"><label for="color_mode" class="control-title">${esc(t.colorMode)}</label>${this._info("color_mode_help", esc(t[`${mode}Desc`]))}</div><select id="color_mode">${["average", "perceptual", "dominant"].map((key) => `<option value="${key}" ${mode === key ? "selected" : ""}>${esc(t[key])}</option>`).join("")}</select></div>`;
-    if (basicsOnly) return `<section class="card atmosphere-settings"><h2>${esc(t.global)}</h2><p class="intro">${esc(t.globalHint)}</p><div class="section-controls">${source + algorithm + range("intensity", t.intensity, t.intensityDesc) + range("saturation", t.saturation) + range("minimum_brightness", t.minBrightness) + range("brightness", t.brightness)}</div></section>`;
+    const brightnessModel = `<div class="control"><div class="control-heading"><label for="brightness_model" class="control-title">${esc(t.brightness_model)}</label>${this._info("brightness_model_help",esc(t.brightnessModelHint))}</div><select id="brightness_model">${this._optionMarkup("brightness_model",g.brightness_model || "perceptual")}</select></div>`;
+    if (basicsOnly) return `<section class="card atmosphere-settings"><h2>${esc(t.global)}</h2><p class="intro">${esc(t.globalHint)}</p><div class="section-controls">${source + (this.currentPreset.rendering?.mode==="ambient"?`<div hidden>${algorithm}</div>`:algorithm) + brightnessModel + range("intensity", t.intensity, t.intensityDesc) + range("saturation", t.saturation) + range("minimum_brightness", t.minBrightness) + range("brightness", t.brightness)}</div></section>`;
     return `<section class="card settings-accordion">
       ${section("speed", t.speed, range("poll_rate", t.pollRate, t.pollRateDesc) + range("update_rate", t.fps, t.fpsDesc) + range("transition", t.transition) + range("smoothing", t.smoothing) + range("threshold", t.threshold))}
       ${section("dark", t.darkScenes, `<p class="section-note">${esc(t.darkShort)}</p>` + range("black_threshold", t.blackThreshold, t.blackThresholdDesc) + range("black_hold_ms", t.blackHold, t.blackHoldDesc) + range("fade_to_black", t.fadeBlack, t.fadeBlackDesc) + range("off_delay", t.offDelay, t.offDelayDesc))}
@@ -978,6 +1119,18 @@ class AmbilightSyncPanel extends HTMLElement {
       <div class="connection-debug"><strong>${esc(this._label("Соединение с TV", "TV connection"))}</strong><pre id="connection-debug"></pre></div>
       <button id="debug-reset" class="secondary" type="button">${esc(t.debugReset)}</button>
       <div class="debug-pipeline"><strong>${esc(t.debugPipeline)}</strong><select id="debug-light" aria-label="${esc(t.diagnostics)}">${Object.keys(this.currentPreset?.lights || {}).map((id) => `<option value="${esc(id)}" ${this._debugLight === id ? "selected" : ""}>${esc(this._lightName(id))}</option>`).join("")}</select><pre id="debug-pipeline">${esc(t.debugWaiting)}</pre></div>
+      <details class="debug-pipeline disclosure" data-debug-test>
+        <summary>${esc(t.testTitle)}</summary>
+        <p class="help">${esc(t.testHint)}</p>
+        <select id="debug-pattern" aria-label="${esc(t.testTitle)}">${TEST_PATTERNS.map((pattern,i)=>`<option value="${pattern}">${esc(t.testPatterns[i])}</option>`).join("")}</select>
+        <div class="backup-actions">
+          <button type="button" class="secondary" id="debug-preview">${esc(t.testPreview)}</button>
+          <button type="button" class="secondary" id="debug-compare">${esc(t.testCompare)}</button>
+          <button type="button" class="secondary" id="debug-play">${esc(t.testPlay)}</button>
+          <button type="button" class="secondary" id="debug-stop" hidden>${esc(t.testStop)}</button>
+        </div><p id="debug-test-status" role="status" class="help"></p>
+        <pre id="debug-test-result" hidden></pre>
+      </details>
       <div class="debug-diagnostics"><div class="diagnostics-heading"><h2>${esc(t.diagnostics)}</h2><span class="eyebrow">${esc(t.tvDiagnostics)}</span></div><p id="tv-diagnostics">${esc(t.targetRate)} ${status?.diagnostics?.tv?.target_poll_rate_hz ?? g.poll_rate} Hz · ${esc(t.actualRate)} ${status?.diagnostics?.tv?.actual_poll_rate_hz ?? 0} Hz</p><p id="renderer-diagnostics">${esc(status?.diagnostics?.rendering?.active_mode || "classic")}</p><p>${esc(t.serviceHint)}</p></div>
     </div></section>`;
   }
@@ -996,6 +1149,12 @@ class AmbilightSyncPanel extends HTMLElement {
     const enabled = Object.prototype.hasOwnProperty.call(overrides, "color_mode");
     const value = enabled ? overrides.color_mode : this._globalValue("color_mode");
     return `<div class="override-row"><label class="override-check"><input type="checkbox" data-override-check="color_mode" ${enabled ? "checked" : ""}><span>${esc(this.t.colorMode)}</span></label><select aria-label="${esc(this.t.colorMode)}" data-override-value="color_mode" ${enabled ? "" : "disabled"}><option value="average" ${value === "average" ? "selected" : ""}>${esc(this.t.average)}</option><option value="perceptual" ${value === "perceptual" ? "selected" : ""}>${esc(this.t.perceptual)}</option><option value="dominant" ${value === "dominant" ? "selected" : ""}>${esc(this.t.dominant)}</option></select></div>`;
+  }
+
+  _overrideSelect(entityId,key) {
+    const label=this.t[key], value=this._overrideValue(entityId,key);
+    const enabled=Object.hasOwn(this.currentPreset.lights[entityId].overrides || {},key);
+    return `<div class="override-row"><label class="override-check"><input type="checkbox" data-override-check="${key}" ${enabled?"checked":""}><span>${esc(label)}</span></label><select aria-label="${esc(label)}" data-override-value="${key}" ${enabled?"":"disabled"}>${this._optionMarkup(key,value)}</select></div>`;
   }
 
   _zoneOptions(selected) {
@@ -1154,6 +1313,7 @@ class AmbilightSyncPanel extends HTMLElement {
         ${this._overrideRange(entityId, "smoothing", t.smoothing)}
         ${this._overrideRange(entityId, "intensity", t.intensity)}
         ${this._overrideRange(entityId, "brightness", t.brightness)}
+        ${this._overrideSelect(entityId,"brightness_model")}
         ${this._overrideRange(entityId, "minimum_brightness", t.minBrightness)}
         ${this._overrideRange(entityId, "saturation", t.saturation)}
         ${this._overrideRange(entityId, "threshold", t.threshold)}
@@ -1164,6 +1324,7 @@ class AmbilightSyncPanel extends HTMLElement {
         ${this._overrideRange(entityId, "scene_cut_threshold", t.sceneCutThreshold)}
         ${this._overrideRange(entityId, "scene_cut_transition", t.sceneCutTransition)}
         <div ${ambient?"hidden":""}>${this._overrideRange(entityId, "corner_influence", t.cornerInfluence)}</div>
+        ${ambient?AMBIENT_OVERRIDES.map(key=>RANGE_META[key]?this._overrideRange(entityId,key,t[key]):this._overrideSelect(entityId,key)).join(""):""}
       </div></details>
     </section>`;
   }
@@ -1189,7 +1350,7 @@ class AmbilightSyncPanel extends HTMLElement {
       card.querySelectorAll("[data-effect-input][data-edited]").forEach(input=>item.inputs[input.dataset.effectInput]=input.value);
       if(card.querySelector("[data-effect-light][data-edited]"))item.lights=[...card.querySelectorAll("[data-effect-light]:checked")].map(input=>input.dataset.effectLight);
     });
-    for (const key of ["source", "color_mode", "inactivity_mode", "external_control"]) {
+    for (const key of ["source", "color_mode", "brightness_model", "inactivity_mode", "external_control"]) {
       const input = root.getElementById(key);
       if (input?.dataset.edited) g[key] = input.value;
     }
@@ -1211,19 +1372,58 @@ class AmbilightSyncPanel extends HTMLElement {
       if (card.querySelector(".source-row [data-edited]")) {
         light.sources = [...card.querySelectorAll(".source-row")].map((row) => ({ zone: row.querySelector("[data-source-zone]").value, weight: Number(row.querySelector("[data-source-weight]").value) || 0 })).filter((source) => source.weight > 0);
       }
-      const overrides = {};
+      const overrides = {...light.overrides};
       card.querySelectorAll("[data-override-check]").forEach((check) => {
-        if (!check.checked) return;
         const key = check.dataset.overrideCheck;
+        if (!check.checked) {delete overrides[key];return;}
         const input = card.querySelector(`[data-override-value="${CSS.escape(key)}"]`);
-        if (input.dataset.edited) overrides[key] = key === "color_mode" ? input.value : Number(input.value);
-        else overrides[key] = light.overrides?.[key] ?? g[key];
+        if (input.dataset.edited || !Object.hasOwn(overrides,key)){
+          if(key==="ambient_material")overrides[key]=input.value==="true";
+          else overrides[key]=input.tagName==="SELECT"?input.value:Number(input.value);
+        }
       });
       light.overrides = overrides;
     });
   }
 
+  _switchEntry(select) {
+    if (select.value === this._entryId) return;
+    if (this._dirty && !window.confirm(this._label(
+      "Сменить телевизор и удалить несохранённые изменения?",
+      "Switch TVs and discard unsaved changes?"
+    ))) {
+      select.value = this._entryId;
+      return;
+    }
+    this._stopColorTest();
+    this._clearRoomSelection();
+    this._roomHistory = [];
+    this._roomFuture = [];
+    this._roomInputBefore = null;
+    this._entryId = select.value;
+    this._entryEpoch++;
+    this._cancelRoomPreview();
+    this._dirty = false;
+    this._draftRevision++;
+    this._requestError = null;
+    this._saveFailure = null;
+    this._clearSaveNotice();
+    this._conflict = false;
+    this._statusRequest = null;
+    this._configRequest = null;
+    const entry = this.currentEntry;
+    this._draft = entry ? clone(entry) : null;
+    this._editPresetId = this.profile?.active_preset || Object.keys(this.profile?.presets || {})[0] || null;
+    this._lastStatus = entry?.status || null;
+    this._tvPreview = this._lastStatus?.tv_preview || null;
+    this._previewRequest = null;
+    this._render();
+    this._refreshTVPreview();
+    this._queueRoomPreview();
+  }
+
   _switchEditPreset(id) {
+    this._stopColorTest();
     this._clearRoomSelection();
     this._readCurrentPresetControls();
     if (this.profile?.presets?.[id]) { this._cancelRoomPreview(); this._editPresetId = id; this._render(); this._queueRoomPreview(); }
@@ -1369,17 +1569,17 @@ class AmbilightSyncPanel extends HTMLElement {
     const {entryId,connection} = request;
     this._statusRequest = request;
     try {
-      const status = await connection.sendMessagePromise({ type:"ambilight_sync/get_status", entry_id:entryId });
+      const status = await connection.sendMessagePromise({ type:"ambilight_sync/get_status", entry_id:entryId, include_tv_preview:false });
       if (this._statusRequest !== request || entryId !== this._entryId || connection !== this._hass?.connection || !this.isConnected) return;
+      const runningChanged = Boolean(this._lastStatus?.running) !== Boolean(status?.running);
       this._lastStatus = status;
       this._connectionError = null;
-      this._tvPreview = status.tv_preview || null;
-      this._updateAmbientPreview(this._tvPreview);
-      if (status?.active_preset && this.profile?.presets?.[status.active_preset]) {
+      if (!this._dirty && !this._saving && !status?.profile_revision &&
+          status?.active_preset && this.profile?.presets?.[status.active_preset]) {
         this.profile.active_preset = status.active_preset;
         this._updatePresetBadge();
       }
-      this._updateStatusDom(status);
+      this._updateStatusDom(status, runningChanged);
       this._updatePreviewDom(status.previews || {});
       if(this._tab==="atmosphere" && this.currentPreset?.rendering?.mode==="ambient" &&
          (this._dirty || this.profile?.active_preset!==this._editPresetId) && !document.hidden)this._queueRoomPreview();
@@ -1402,7 +1602,7 @@ class AmbilightSyncPanel extends HTMLElement {
   }
 
   _conflictText() {
-    return this.t === TEXT.ru ? "Настройки изменены в другом окне. Обновите их перед сохранением." : "Settings changed in another window. Reload before saving.";
+    return this.t === TEXT.ru ? "Сохранённые настройки изменились вне панели. Обновите их перед сохранением." : "Saved settings changed outside this panel. Reload before saving.";
   }
 
   async _refreshEntryConfig(request) {
@@ -1414,9 +1614,16 @@ class AmbilightSyncPanel extends HTMLElement {
       if (this._configRequest !== request || this._entryId !== request.entryId || this._hass?.connection !== request.connection || this._dirty || this._draftRevision !== revision || !this.isConnected) return;
       const updated = data.entries?.find((entry) => entry.entry_id === request.entryId);
       if (!updated) return;
+      const followActive = this._editPresetId === this.profile?.active_preset;
+      if (updated.room_revision !== this._draft?.room_revision) {
+        this._roomHistory = [];
+        this._roomFuture = [];
+        this._roomInputBefore = null;
+        this._roomDrag = null;
+      }
       this._entries = data.entries;
       this._draft = clone(updated);
-      if (!this.profile.presets[this._editPresetId]) this._editPresetId = this.profile.active_preset;
+      if (followActive || !this.profile.presets[this._editPresetId]) this._editPresetId = this.profile.active_preset;
       this._lastStatus = updated.status;
       this._requestError = null;
       this._saveFailure = null;
@@ -1443,7 +1650,7 @@ class AmbilightSyncPanel extends HTMLElement {
     }
   }
 
-  _updateStatusDom(status) {
+  _updateStatusDom(status, updateAmbient = true) {
     this.shadowRoot?.querySelectorAll("[data-participating]").forEach(input=>{if(!input.disabled)input.checked=!status?.excluded?.includes(input.dataset.participating)&&!status?.diagnostics?.lights?.[input.dataset.participating]?.external_control;});
     const state = this.shadowRoot?.getElementById("sync-status");
     const toggle = this.shadowRoot?.getElementById("sync-toggle");
@@ -1462,7 +1669,7 @@ class AmbilightSyncPanel extends HTMLElement {
       error.querySelector("[data-error-message]").textContent=message?`${this.t.error}: ${message}`:"";
       error.hidden=!message || this._dismissedErrors.get(this._entryId)===message;
     }
-    this._updateAmbientPreview(this._tvPreview,running);
+    if (updateAmbient) this._updateAmbientPreview(this._tvPreview,running);
     const reload = this.shadowRoot?.getElementById("reload-config");
     if (reload) reload.hidden = !this._conflict;
   }
@@ -1726,7 +1933,7 @@ class AmbilightSyncPanel extends HTMLElement {
       });
     });
     const markInput = (event) => {
-      if (!event.target.matches("input, select") || event.target.closest("dialog") || event.target.matches("[data-participating]") || ["entry-select", "preset-select", "debug-light", "room-node", "backup-file", "room-alternate", "effect-file"].includes(event.target.id)) return;
+      if (!event.target.matches("input, select") || event.target.closest("dialog, [data-debug-test]") || event.target.matches("[data-participating]") || ["entry-select", "preset-select", "debug-light", "room-node", "backup-file", "room-alternate", "effect-file"].includes(event.target.id)) return;
       event.target.dataset.edited = "true";
       this._markDirty();
     };
@@ -1770,10 +1977,12 @@ class AmbilightSyncPanel extends HTMLElement {
     root.getElementById("inactivity_mode")?.addEventListener("change",()=>this._syncInactivityControls());
     root.getElementById("debug-toggle")?.addEventListener("click", () => {
       this._debugVisible = !this._debugVisible;
+      if(!this._debugVisible)this._stopColorTest();
       root.getElementById("debug-settings").hidden = !this._debugVisible;
       root.getElementById("debug-toggle").setAttribute("aria-expanded", String(this._debugVisible));
     });
     root.getElementById("debug-light")?.addEventListener("change", (event) => {
+      this._stopColorTest();
       this._debugLight = event.target.value;
       this._updatePreviewDom(this._lastStatus?.previews || {});
     });
@@ -1782,6 +1991,11 @@ class AmbilightSyncPanel extends HTMLElement {
       root.getElementById("source_help").textContent = this.t[root.getElementById("source").value === "measured" ? "measuredDesc" : "processedDesc"];
       this._updateSettingsSummaries();
     });
+    root.getElementById("debug-preview")?.addEventListener("click",()=>this._runColorTest("preview"));
+    root.getElementById("debug-compare")?.addEventListener("click",()=>this._runColorTest("preview",true));
+    root.getElementById("debug-play")?.addEventListener("click",()=>this._runColorTest("play"));
+    root.getElementById("debug-stop")?.addEventListener("click",()=>this._stopColorTest());
+    root.getElementById("brightness_model")?.addEventListener("change",()=>this._syncInheritedOverrideValues("brightness_model"));
     root.getElementById("debug-reset")?.addEventListener("click", () => {
       this._markDirty();
       for (const key of ["neutral_strength", "neutral_noise_floor"]) {
@@ -1791,30 +2005,7 @@ class AmbilightSyncPanel extends HTMLElement {
         this._updateRangeOutput(input);
       }
     });
-    root.getElementById("entry-select")?.addEventListener("change", (e) => {
-      this._clearRoomSelection();this._roomHistory=[];this._roomFuture=[];this._roomInputBefore=null;
-      this._readCurrentPresetControls();
-      this._entryId = e.target.value;
-      this._entryEpoch++;
-      this._cancelRoomPreview();
-      this._dirty = false;
-      this._draftRevision++;
-      this._requestError = null;
-      this._saveFailure = null;
-      this._clearSaveNotice();
-      this._conflict = false;
-      this._statusRequest = null;
-      this._configRequest = null;
-      const entry = this.currentEntry;
-      this._draft = entry ? clone(entry) : null;
-      this._editPresetId = this.profile?.active_preset || Object.keys(this.profile?.presets || {})[0] || null;
-      this._lastStatus = entry?.status || null;
-      this._tvPreview = this._lastStatus?.tv_preview || null;
-      this._previewRequest = null;
-      this._render();
-      this._refreshTVPreview();
-      this._queueRoomPreview();
-    });
+    root.getElementById("entry-select")?.addEventListener("change", (event) => this._switchEntry(event.target));
     root.getElementById("preset-select")?.addEventListener("change", (e) => this._switchEditPreset(e.target.value));
     root.getElementById("create-preset")?.addEventListener("click", () => this._createPreset(false));
     root.getElementById("duplicate-preset")?.addEventListener("click", () => this._createPreset(true));
@@ -1894,6 +2085,8 @@ class AmbilightSyncPanel extends HTMLElement {
 
   _showTab(tab) {
     if (!["atmosphere", "lights", "settings", "lab"].includes(tab)) return;
+    if(tab!=="settings")this._stopColorTest();
+    this._readCurrentPresetControls();
     if(tab!=="atmosphere")this._clearRoomSelection();
     this._tab = tab;
     this.shadowRoot.querySelectorAll("[data-tab]").forEach((button) => {
@@ -1906,6 +2099,71 @@ class AmbilightSyncPanel extends HTMLElement {
     });
     if (tab === "lights") this._lightNodes.forEach((refs, entityId) => this._updateSpatialMapDom(entityId, this._latestPreviews[entityId]));
     if (tab === "atmosphere") { this._refreshTVPreview(); this._drawRoom(); this._queueRoomPreview(); }
+  }
+
+  _stopColorTest() {
+    const test=this._colorTest;
+    this._colorTest=null;
+    this._colorTestRequest=null;
+    if(!test)return;
+    clearTimeout(test.timer);
+    this.shadowRoot?.getElementById("debug-stop")?.setAttribute("hidden","");
+    const status=this.shadowRoot?.getElementById("debug-test-status");
+    if(status)status.textContent="";
+    return test.connection.sendMessagePromise({type:"ambilight_sync/color_diagnostics",
+      entry_id:test.entry, action:"stop", owner:this._identifyOwner}).catch(()=>{});
+  }
+
+  async _runColorTest(action,compare=false) {
+    const root=this.shadowRoot, status=root.getElementById("debug-test-status");
+    const output=root.getElementById("debug-test-result");
+    const light=root.getElementById("debug-light").value;
+    if(!light){status.textContent=this.t.noLights;return;}
+    const connection=this._hass.connection, entry=this._entryId, epoch=this._entryEpoch;
+    const message={type:"ambilight_sync/color_diagnostics",entry_id:entry,action,light,
+      pattern:compare?"compare":root.getElementById("debug-pattern").value};
+    if(action==="preview"){
+      this._readCurrentPresetControls();
+      message.preset=clone(this.currentPreset);
+    }else{
+      if(this.profile.active_preset!==this._editPresetId){
+        status.textContent=this._label("Выберите активный пресет.","Select the active preset.");return;
+      }
+      this._stopColorTest();
+      message.owner=this._identifyOwner;
+    }
+    const request={connection,entry};
+    this._colorTestRequest=request;
+    if(action==="play")this._colorTest=request;
+    try{
+      const result=await connection.sendMessagePromise(message);
+      if(epoch!==this._entryEpoch || this._colorTestRequest!==request || !status.isConnected)return;
+      if(action==="play"){
+        if(this._colorTest!==request)return;
+        status.textContent=this.t.testRunning;
+        root.getElementById("debug-stop").hidden=false;
+        request.timer=setTimeout(()=>{if(this._colorTest===request)this._stopColorTest();},result.duration*1000);
+      }else{
+        const label=(ru,en)=>this._label(ru,en);
+        const stages={spatial_rgb:label("Пространственное смешивание","Spatial mix"),source_rgb:label("После выбора цвета","Color selection"),primary_rgb:label("Основной цвет Ambient","Ambient primary"),
+          input_rgb:label("Цвет движка","Renderer RGB"),smoothed_rgb:label("После сглаживания","Smoothed RGB"),
+          corrected_rgb:label("Общая коррекция цвета","Global color correction"),output_rgb:label("Итоговый цвет","Output RGB"),
+          brightness:this.t.brightness,luminance:label("Вход для определения чёрного","Black detection input"),
+          command:label("Команда Home Assistant","Home Assistant command"),state:label("Состояние","State")};
+        output.textContent=Object.entries(result).map(([source, trace])=>{
+          const heading=source==="test"?this.t.testPreview:this.t[source];
+          if(trace.error)return `${heading}\n${trace.error}`;
+          const values=Object.entries(stages).filter(([key])=>key in trace).map(([key,title])=>`${title} · ${JSON.stringify(trace[key])}`);
+          const samples=Object.entries(trace.samples || {}).map(([side,colors])=>`${this.t[side]} · ${colors.map(rgb=>rgb.join(",")).join("  ")}`);
+          return [heading,...values,label("Входные RGB по сторонам","Source RGB by side"),...samples].join("\n");
+        }).join("\n\n");
+        output.hidden=false;
+      }
+    }catch(error){
+      const current=this._colorTestRequest===request;
+      if(this._colorTest===request)this._stopColorTest();
+      if(current && epoch===this._entryEpoch && status.isConnected)status.textContent=error?.message || String(error);
+    }
   }
 
   _syncRangeFill(input) {
@@ -2398,10 +2656,10 @@ class AmbilightSyncPanel extends HTMLElement {
     .status-error,.error-card{padding:16px 20px;border-radius:16px;background:var(--ui-error-bg);color:var(--ui-error);font-size:13px;overflow-wrap:anywhere;margin-bottom:20px}.loading,.empty-state{padding:32px;border-radius:24px;background:var(--ui-surface);color:var(--ui-muted);box-shadow:var(--ui-shadow);font-size:14px}.lights-grid>.empty-state{grid-column:1/-1}
     .status-error{display:flex;align-items:flex-start;gap:12px;padding:12px 12px 12px 20px}.status-error [data-error-message]{flex:1;min-width:0;align-self:center}.status-error button{flex:none;width:44px;min-height:44px;padding:0;background:transparent;color:inherit;font-size:24px;line-height:1}
     .rendering-card h2{margin:0 0 16px}.rendering-card>.control{max-width:540px}.rendering-card .control-title{display:block}.rendering-card p.help{font-size:12px;line-height:1.6;margin:12px 0 16px}
-    .ambient-behavior-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:22px;align-items:end}.ambient-behavior-row .check-row{min-height:46px;padding-bottom:10px;font-size:13px}.room-heading{display:flex;justify-content:space-between;align-items:center;gap:14px;margin-top:24px}.room-heading h3{font-size:17px;font-weight:600;margin:0}.room-heading button{font-size:12px;min-height:44px;padding:8px 12px}
+    .ambient-options{margin:12px 0}.ambient-options>.check-row{margin-top:10px}.ambient-options>button{margin-top:12px}.ambient-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:12px 20px;margin:12px 0;padding:0;border:0;min-width:0}.ambient-fields:disabled{opacity:.55}.room-heading{display:flex;justify-content:space-between;align-items:center;gap:14px;margin-top:24px}.room-heading h3{font-size:17px;font-weight:600;margin:0}.room-heading button{font-size:12px;min-height:44px;padding:8px 12px}
     .room-views{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px}.room-view{min-width:0;padding:14px 8px 8px;border:1px solid var(--ui-border);border-radius:18px;background:var(--ui-subtle)}.room-view>strong{display:block;font-size:12px;font-weight:500;margin:0 10px 6px;color:var(--ui-muted)}.room-view svg{width:100%;height:auto;display:block;aspect-ratio:5/3;touch-action:none;overflow:hidden;border-radius:12px}.room-grid path{stroke:var(--ui-border);stroke-width:.7;fill:none;pointer-events:none}.room-node{cursor:grab;touch-action:none}.room-node:active{cursor:grabbing}.room-node text{fill:var(--ui-muted);font-size:11px;pointer-events:none;user-select:none}.room-node .room-marker{stroke:var(--ui-surface);stroke-width:3}.room-hit{stroke:transparent;stroke-width:2}.room-node.selected .room-hit{stroke:var(--ui-accent)}.room-tv{fill:#20242e;stroke:#8892a3;stroke-width:2}.room-tv-edge{stroke:var(--ui-text);stroke-width:12;stroke-linecap:round}.room-facing{fill:none;stroke:var(--ui-accent);stroke-width:2}.room-facing-dot{fill:var(--ui-accent)}.room-tv-hit{fill:transparent;stroke:transparent;stroke-width:2}.room-node.selected .room-tv-hit{stroke:var(--ui-accent)}.room-node text.room-tv-label{fill:var(--ui-text);paint-order:stroke;stroke:var(--ui-surface);stroke-width:3px;font-weight:600}.room-axis{font-size:10px;fill:var(--ui-muted);pointer-events:none}
     .room-coordinates{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin:18px 0}.room-coordinates label{display:flex;flex-direction:column;gap:8px;min-width:0;font-size:12px;color:var(--ui-muted)}.room-coordinates label>span{flex:1}.room-coordinates input{margin-top:0;width:100%;min-width:0;min-height:46px;padding:10px 12px;border:1px solid transparent;border-radius:14px;background:var(--ui-subtle);font-size:14px;color:var(--ui-text)}.room-coordinates input:invalid{border-color:var(--ui-error)}#room-tv-controls details{margin-top:10px}#room-tv-controls summary{font-size:13px;color:var(--ui-muted);min-height:44px;cursor:pointer}.ambient-light-position{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin:0;padding:12px 0}.ambient-light-position span{font-size:12px;color:var(--ui-muted)}.ambient-light-position button{font-size:12px}
-    @container(max-width:700px){.room-views{grid-template-columns:minmax(0,1fr)}.ambient-behavior-row{grid-template-columns:minmax(0,1fr);gap:14px}.ambient-behavior-row .check-row{padding:0}.room-coordinates{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.room-coordinates label:has([data-room-value="z"]){grid-column:1/-1}.room-heading{align-items:flex-start;flex-direction:column;gap:12px}.room-view{padding:12px 6px 6px}}
+    @container(max-width:700px){.room-views{grid-template-columns:minmax(0,1fr)}.room-coordinates{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.room-coordinates label:has([data-room-value="z"]){grid-column:1/-1}.room-heading{align-items:flex-start;flex-direction:column;gap:12px}.room-view{padding:12px 6px 6px}}
     @container(max-width:900px){.preset-card{grid-template-columns:1fr}.preset-actions{justify-content:flex-start}.lights-grid{grid-template-columns:1fr}.topbar{grid-template-columns:200px minmax(0,1fr);gap:24px}.ambient-visual{width:184px;height:104px}}
     @container(max-width:600px){main{padding:24px 16px 32px}header{gap:8px;flex-wrap:wrap}h1{font-size:24px;line-height:30px;letter-spacing:-.5px}header p{font-size:12px}.brand{gap:10px}.logo{width:34px;height:34px;flex-basis:34px}.logo svg{width:24px;height:24px}.version{font-size:11px;padding:4px 7px}.primary-nav{width:100%;margin-bottom:20px}.primary-nav button{font-size:13px;padding:10px 6px}.card,.light-card{padding:20px}.topbar{display:flex;flex-direction:column;gap:20px;text-align:center;padding:28px 24px}.ambient-stage{min-height:166px;max-width:240px}.hero-info{align-items:center;width:100%;gap:12px}.tv-control{align-items:center}.tv-control select{text-align:center;padding-left:24px;font-size:20px}.hero-actions{justify-content:center;gap:12px}.section-controls{grid-template-columns:1fr;gap:22px}.preset-actions{gap:8px}.preset-actions button{font-size:12px;padding:10px 12px}.section-title{flex-direction:column;align-items:stretch;gap:16px}.lights-title select{width:100%}.settings-accordion{padding-top:4px;padding-bottom:4px}.settings-toggle{padding:20px 0}.settings-toggle small{font-size:11px}.settings-toggle strong{font-size:15px}.light-name strong{font-size:15px}.light-head{gap:10px}.spatial-box{padding:12px}.source-row{grid-template-columns:minmax(0,1fr) 44px;gap:8px}.source-row>select{grid-column:1/-1}.source-row .weight{width:104px}.source-row select{font-size:13px;padding-left:10px}.source-row .icon-btn{width:44px}.diagnostics-heading{align-items:flex-start;flex-direction:column;gap:4px}.range-row{grid-template-columns:minmax(0,1fr) 62px;gap:12px}}
     .room-tools,.backup-actions{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin:14px 0}.room-tools>div{display:flex;gap:8px}.room-tools .help{flex:1;min-width:180px}.room-tools button{font-size:12px;padding:10px 12px;gap:8px}.room-tool-icon{display:block;width:20px;height:20px;flex:none;fill:currentColor;pointer-events:none}.room-alternates{padding:12px 0}.room-alternates summary{cursor:pointer;min-height:44px}.room-alternates button{margin-top:12px}

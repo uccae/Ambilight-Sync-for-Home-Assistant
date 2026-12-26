@@ -19,14 +19,16 @@ from .config_model import (
     resolve_preset,
 )
 from .const import CONF_POSITION_MODE, DOMAIN, POSITION_MODE_MANUAL, ZONE_CONFIG_KEYS
-from .manager import AmbilightSyncManager
+from .manager import AmbilightSyncManager, LightOwnershipError
 from .capabilities import light_capabilities, copy_light_settings
 from .room_store import get_room_store, ENTITY, complete_transaction
 from .profile_store import (
-    ProfileConflictError, profile_lock, profile_revision, store_profile, store_profile_locked,
+    ProfileConflictError, entry_profile_revision, profile_lock, store_profile, store_profile_locked,
 )
 from .backup import export_backup, prepare_import, apply_import
 from .effects import parse_import
+from .diagnostics import COLOR_TEST_SECONDS, PATTERNS
+from .ambient import effective_ambient_overrides, normalize_ambient_options
 
 _FLAG = "_sidebar_websocket_registered"
 
@@ -39,7 +41,8 @@ def _loaded(hass, entry_id):
     return manager
 
 
-def _status(hass: HomeAssistant, entry_id: str) -> dict[str, Any]:
+def _status(hass: HomeAssistant, entry_id: str, *, include_tv_preview: bool = True) -> dict[str, Any]:
+    store = get_room_store(hass)
     manager: AmbilightSyncManager | None = hass.data.get(DOMAIN, {}).get(entry_id)
     if manager is None:
         return {
@@ -58,12 +61,12 @@ def _status(hass: HomeAssistant, entry_id: str) -> dict[str, Any]:
         "active_preset": manager.active_preset_id,
         "active_preset_name": manager.active_preset_name,
         "previews": manager.previews,
-        "tv_preview": manager.tv_preview,
+        "tv_preview": manager.tv_preview if include_tv_preview else None,
         "diagnostics": manager.diagnostics,
-        "profile_revision": profile_revision(profile_config_from_entry(manager.entry)),
-        "excluded": list(get_room_store(hass).data["excluded"] if get_room_store(hass) else manager._excluded),
+        "profile_revision": entry_profile_revision(hass, manager.entry),
+        "excluded": list(store.data["excluded"] if store else manager._excluded),
         "identifying": manager._identify_entity,
-        "room_revision": get_room_store(hass).revision if get_room_store(hass) else None,
+        "room_revision": store.revision if store else None,
     }
 
 
@@ -90,7 +93,7 @@ def _serialize_entry(hass: HomeAssistant, entry) -> dict[str, Any]:
         "entry_id": entry.entry_id,
         "title": entry.title,
         "profile_config": profile_config,
-        "profile_revision": profile_revision(profile_config_from_entry(entry)),
+        "profile_revision": entry_profile_revision(hass, entry),
         "room": room_store.room(entry.entry_id) if room_store else None,
         "room_revision": room_store.revision if room_store else None,
         "room_alternates": [deepcopy(i) for i in room_store.data["migration"] if i["entry_id"] == entry.entry_id] if room_store else [],
@@ -120,6 +123,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_get_status)
     websocket_api.async_register_command(hass, ws_get_tv_preview)
     websocket_api.async_register_command(hass, ws_preview_ambient)
+    websocket_api.async_register_command(hass, ws_color_diagnostics)
     websocket_api.async_register_command(hass, ws_set_running)
     websocket_api.async_register_command(hass, ws_save_profile_config)
     websocket_api.async_register_command(hass, ws_activate_preset)
@@ -151,6 +155,7 @@ def ws_get_config(
     {
         vol.Required("type"): "ambilight_sync/get_status",
         vol.Required("entry_id"): str,
+        vol.Optional("include_tv_preview", default=True): bool,
     }
 )
 def ws_get_status(
@@ -164,7 +169,9 @@ def ws_get_status(
             msg["id"], websocket_api.const.ERR_NOT_FOUND, "Ambilight Sync entry not found"
         )
         return
-    connection.send_result(msg["id"], _status(hass, entry.entry_id))
+    connection.send_result(
+        msg["id"], _status(hass, entry.entry_id, include_tv_preview=msg["include_tv_preview"]),
+    )
 
 
 @callback
@@ -217,6 +224,36 @@ def ws_preview_ambient(hass: HomeAssistant, connection: websocket_api.ActiveConn
         result = manager.preview_ambient(msg["rendering"], msg["lights"])
     except (TypeError, ValueError) as exc:
         connection.send_error(msg["id"], websocket_api.const.ERR_INVALID_FORMAT, str(exc))
+        return
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "ambilight_sync/color_diagnostics",
+    vol.Required("entry_id"): str,
+    vol.Required("action"): vol.In(("preview", "play", "stop")),
+    vol.Optional("pattern"): vol.In((*PATTERNS, "compare")),
+    vol.Optional("light"): str,
+    vol.Optional("preset"): dict,
+    vol.Optional("owner"): vol.All(str, vol.Length(min=1, max=80)),
+})
+@websocket_api.async_response
+async def ws_color_diagnostics(hass, connection, msg):
+    try:
+        manager = _loaded(hass, msg["entry_id"])
+        action = msg["action"]
+        if action == "preview":
+            result = await manager.color_diagnostics(msg["preset"], msg["light"], msg["pattern"])
+        else:
+            owner = (connection, msg["owner"])
+            if action == "stop":
+                manager.stop_color_test(owner)
+            else:
+                manager.start_color_test(msg["light"], msg["pattern"], owner)
+            result = {"duration": COLOR_TEST_SECONDS if action == "play" else 0}
+    except (KeyError, TypeError, ValueError, TimeoutError) as exc:
+        connection.send_error(msg["id"], websocket_api.const.ERR_INVALID_FORMAT, str(exc) or "The TV did not respond")
         return
     connection.send_result(msg["id"], result)
 
@@ -328,7 +365,11 @@ async def ws_identify(hass, connection, msg):
         if entity is not None and not ENTITY.fullmatch(entity):
             raise ValueError("Invalid light entity ID")
         await manager.async_identify(entity, msg["owner"], hold=msg.get("hold", False), renew=msg.get("renew", False))
-        connection.send_result(msg["id"], {"identifying": manager._identify_entity, "owned": manager._identify_owner == msg["owner"]})
+        connection.send_result(msg["id"], {
+            "identifying": manager._identify_entity,
+            "owned": manager._identify_owner == msg["owner"],
+            "manual": entity is not None and manager.under_manual_control(entity),
+        })
     except (ValueError, TypeError) as exc:
         connection.send_error(msg["id"], "invalid_format", str(exc))
 
@@ -391,6 +432,10 @@ async def ws_copy_settings(hass, connection, msg):
         from .config_model import effective_settings
         settings = effective_settings(preset["global"], source.get("overrides"))
         overrides = {k: settings[k] for k in OVERRIDABLE_SETTINGS if k in settings}
+        rendering = preset["rendering"]
+        overrides.update(effective_ambient_overrides(rendering, source["overrides"])
+                         if rendering["mode"] == "ambient"
+                         else normalize_ambient_options(source["overrides"], overrides=True))
         result = copy_light_settings({"overrides": overrides}, targets, hass.states)
         connection.send_result(msg["id"], {"lights": result})
     except (KeyError, ValueError, TypeError) as exc:
@@ -465,7 +510,11 @@ async def ws_activate_preset(
             )
             return
         profile_config["active_preset"] = preset_id
-        await store_profile_locked(hass, entry, profile_config)
+        try:
+            await store_profile_locked(hass, entry, profile_config)
+        except LightOwnershipError as exc:
+            connection.send_error(msg["id"], "conflict", str(exc))
+            return
     connection.send_result(msg["id"], _serialize_entry(hass, entry))
 
 

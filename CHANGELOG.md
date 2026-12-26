@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.1
+
+- Add configurable Ambient propagation, color selection and local black detection, with per-light overrides and independent Phosphor controls. Existing presets keep their original defaults.
+- Add Perceptual, Balanced and Peak brightness models independently of black detection, plus draft color diagnostics and bounded live-light tests.
+- Expose active-preset brightness, gamma, intensity, saturation and preset selection as Home Assistant entities for cards and automations.
+- Preserve unsaved panel edits when switching TVs, reconcile externally saved presets, and discard stale color-test responses after stopping or leaving Debug.
+- Bound light service calls and restore attempts. Keep a slow or unavailable lamp from delaying the other lamps and report failed restoration.
+- Increase the retry delay gradually during longer TV outages and resume normal polling after recovery.
+- Preserve the original state of lights that become available after Sync starts. Prevent two active TVs from controlling or restoring the same light.
+- Apply changes to the external-control policy without losing explicit light exclusions.
+- Reuse decoded colors, Spatial weights and per-light settings. Avoid sending the TV frame twice to the sidebar and measure frame-to-Home Assistant latency.
+- Fix backup import on current Home Assistant and accept more than 64 presets within the existing backup size limit. Existing profiles, layouts and TV pairing data are retained.
+- Support both Philips TV library versions used by Home Assistant 2026.10–2026.12 and add automated compatibility and regression checks.
+
 ## 0.6.0
 
 - Add Lab with pause response, unchanged-color blending and Color Echo.
